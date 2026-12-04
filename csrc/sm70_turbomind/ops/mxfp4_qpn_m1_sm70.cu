@@ -12,6 +12,19 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "nvfp4_codebook.cuh"
+
+namespace vllm {
+namespace sm70 {
+
+// The codebook table and its E2M1 flag come from nvfp4_codebook.cuh, which
+// defines one copy per translation unit and registers each with a shared list.
+// Do not define them here: without separable compilation the symbols could not
+// be shared anyway, and a second definition in this TU would not link.
+
+}  // namespace sm70
+}  // namespace vllm
+
 namespace {
 
 constexpr int kQwen38SharedGateHidden = 2560;
@@ -87,18 +100,10 @@ __global__ void qwen38_shared_gate_sigmoid_mul_kernel(
 
 __device__ __forceinline__ void dequant_e2m1x8(unsigned packed, half2 scale,
                                                half2 out[4]) {
-  constexpr unsigned kSign = 0x80008000u;
-  constexpr unsigned kExponentMantissa = 0x0e000e00u;
-  unsigned values[4];
-  values[0] = ((packed << 12) & kSign) | ((packed << 9) & kExponentMantissa);
-  values[1] = ((packed << 8) & kSign) | ((packed << 5) & kExponentMantissa);
-  values[2] = ((packed << 4) & kSign) | ((packed << 1) & kExponentMantissa);
-  values[3] = (packed & kSign) | ((packed >> 3) & kExponentMantissa);
-#pragma unroll
-  for (int index = 0; index < 4; ++index) {
-    out[index] =
-        __hmul2(*reinterpret_cast<const half2*>(&values[index]), scale);
-  }
+  // While kNvfp4CodebookIsE2M1 holds, this is the original bit trick, verified
+  // bit-identical. A loaded codebook clears the flag and this becomes a
+  // 16-entry lookup.
+  vllm::sm70::nvfp4_codebook_decode8(packed, scale, out);
 }
 
 #define VLLM_SM70_MMA_8N8K4(C, A0, A1, B0, B1)                      \
@@ -1791,4 +1796,30 @@ void nvfp4_moe_qpn_raw_w2_reduce_sm70_out(
           reinterpret_cast<half*>(out.data_ptr<at::Half>()),
           static_cast<int>(tokens));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// One-time codebook upload. Constant memory cannot be written during CUDA
+// graph capture, so this is called from weight loading, before capture. See
+// ops/nvfp4_codebook.cuh and vllm/model_executor/layers/nvfp4_codebook.py.
+//
+// Returns how many decoder translation units received the table. Each of them
+// reads its copy back and the upload throws on any mismatch, so the count is
+// for the caller to sanity-check against the number of decoders it expects --
+// a decoder that never registered would silently keep the bit trick.
+TORCH_LIBRARY_FRAGMENT(_C, m) {
+  m.def("sm70_nvfp4_codebook_upload(int[16] half_bits, bool is_e2m1) -> int");
+}
+
+TORCH_LIBRARY_IMPL(_C, CUDA, m) {
+  m.impl(
+      "sm70_nvfp4_codebook_upload",
+      [](std::array<int64_t, 16> half_bits, bool is_e2m1) -> int64_t {
+        unsigned short bits[16];
+        for (int index = 0; index < 16; ++index) {
+          TORCH_CHECK(half_bits[index] >= 0 && half_bits[index] <= 0xffff,
+                      "sm70_nvfp4_codebook_upload: entry exceeds uint16");
+          bits[index] = static_cast<unsigned short>(half_bits[index]);
+        }
+        return vllm::sm70::nvfp4_codebook_upload(bits, is_e2m1);
+      });
 }
