@@ -370,24 +370,29 @@ def ensure_uploaded(model_dir: str | Path | None, device: "torch.device"):
             )
         return codebook, previous[1]
 
-    is_e2m1, decoders = upload(codebook)
-    if decoders < MIN_DECODERS:
+    is_e2m1, counts = upload(codebook)
+    # Checked per module, not against the total: a healthy second module would
+    # otherwise mask a decoder missing from the first.
+    core = counts.get("_C", 0)
+    if core < MIN_DECODERS:
         raise RuntimeError(
-            f"{MANIFEST_NAME}: the upload reached {decoders} NVFP4 decoders, "
+            f"{MANIFEST_NAME}: the upload reached {core} NVFP4 decoders in _C, "
             f"expected at least {MIN_DECODERS}. One decode path would use E2M1 "
             "levels against weights requantised for the trained grid, which is "
             "wrong in a way that looks like slightly worse accuracy."
         )
+    decoders = sum(counts.values())
     _uploaded[index] = (codebook.sha256, decoders)
     logger.info(
         "NVFP4 codebook %s active on device %d: %d levels, max %.4f, %s, "
-        "reached %d decoders.",
+        "reached %d decoders (%s).",
         codebook.sha256[:12],
         index,
         len(codebook.magnitudes),
         codebook.grid_max,
         "E2M1 (identity)" if is_e2m1 else "trained",
         decoders,
+        ", ".join(f"{name}={n}" for name, n in sorted(counts.items())),
     )
     return codebook, decoders
 
@@ -416,30 +421,36 @@ def _extra_codebook_modules() -> list[str]:
     return namespaces
 
 
-def upload(codebook: Codebook) -> tuple[bool, int]:
-    """Pushes the table to every device and every module that owns one.
+def upload(codebook: Codebook) -> tuple[bool, dict[str, int]]:
+    """Pushes the table to every module that owns one.
 
-    Returns ``(is_e2m1, decoders_updated)``. Call once per process, before CUDA
-    graph capture. Constant memory cannot be rewritten while a graph is
+    Returns ``(is_e2m1, decoders_per_module)``. Call once per process, before
+    CUDA graph capture. Constant memory cannot be rewritten while a graph is
     capturing, so this must happen at weight-load time -- which is exactly where
     the fail-closed guard lives.
 
     Each translation unit that decodes NVFP4 has its own copy of the table (the
     module is built without separable compilation, so device symbols cannot be
     shared), and the C++ side throws if any copy fails to take the upload. The
-    count is what the caller checks against the decoders it expects to be live.
+    per-module counts are returned rather than a single total: summing them
+    would let a healthy second module mask a decoder missing from the first,
+    which is the exact failure this is here to catch.
     """
     if not torch.cuda.is_available():
         raise RuntimeError("a CUDA device is required to upload a codebook")
     bits = half_bits(codebook.magnitudes)
     is_e2m1 = codebook.is_e2m1
 
-    targets: list[tuple[str, str]] = [("_C", "sm70_nvfp4_codebook_upload")]
-    targets += [(ns, "nvfp4_codebook_upload")
-                for ns in _extra_codebook_modules()]
+    targets: list[str] = ["_C"]
+    targets += _extra_codebook_modules()
 
-    updated = 0
-    for namespace, op_name in targets:
+    counts: dict[str, int] = {}
+    for namespace in targets:
+        op_name = (
+            "sm70_nvfp4_codebook_upload"
+            if namespace == "_C"
+            else "nvfp4_codebook_upload"
+        )
         ns = getattr(torch.ops, namespace, None)
         op = getattr(ns, op_name, None) if ns is not None else None
         if op is None:
@@ -460,6 +471,6 @@ def upload(codebook: Codebook) -> tuple[bool, int]:
                 "the wrong levels."
             )
         logger.debug("nvfp4 codebook: %s reached %d decoder(s)", namespace, reached)
-        updated += reached
+        counts[namespace] = reached
 
-    return is_e2m1, updated
+    return is_e2m1, counts
