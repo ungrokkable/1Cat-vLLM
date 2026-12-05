@@ -14,6 +14,7 @@
 // bank
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
@@ -28,6 +29,8 @@
 #include <pybind11/pybind11.h>
 #include <torch/library.h>
 #include <torch/types.h>
+
+#include "nvfp4_codebook.cuh"
 
 namespace vllm_fn_sm70 {
 
@@ -76,21 +79,17 @@ __device__ __forceinline__ float fast_exp2(float x) {
   return r;
 }
 
+// Decodes eight packed nibbles and applies the group scale. The E2M1 case is
+// the original bit trick, verbatim, inside nvfp4_codebook_words8; the table
+// path only exists when a checkpoint ships a trained grid. Prefill is the
+// dominant path for long prompts, so leaving this on the bit trick would let a
+// requantised checkpoint decode as if it were E2M1 -- and the identity run
+// cannot detect it, because both paths agree by construction.
 __device__ __forceinline__ uint4 decode_e2m1x8_u4(unsigned packed,
                                                   half2 scale) {
-  constexpr unsigned sign = 0x80008000u, em = 0x0e000e00u;
-  const unsigned v0 = ((packed << 12) & sign) | ((packed << 9) & em);
-  const unsigned v1 = ((packed << 8) & sign) | ((packed << 5) & em);
-  const unsigned v2 = ((packed << 4) & sign) | ((packed << 1) & em);
-  const unsigned v3 = (packed & sign) | ((packed >> 3) & em);
-  const half2 h0 = __hmul2(*reinterpret_cast<const half2*>(&v0), scale);
-  const half2 h1 = __hmul2(*reinterpret_cast<const half2*>(&v1), scale);
-  const half2 h2 = __hmul2(*reinterpret_cast<const half2*>(&v2), scale);
-  const half2 h3 = __hmul2(*reinterpret_cast<const half2*>(&v3), scale);
-  return make_uint4(*reinterpret_cast<const unsigned*>(&h0),
-                    *reinterpret_cast<const unsigned*>(&h1),
-                    *reinterpret_cast<const unsigned*>(&h2),
-                    *reinterpret_cast<const unsigned*>(&h3));
+  __align__(16) half2 lanes[4];
+  vllm::sm70::nvfp4_codebook_decode8(packed, scale, lanes);
+  return *reinterpret_cast<const uint4*>(lanes);
 }
 
 __device__ __forceinline__ void decode_e2m1x8(unsigned packed, half2 scale,
@@ -16034,6 +16033,30 @@ TORCH_LIBRARY(vllm_sm70_fn_prefill, m) {
       "int num_cache_blocks, int q_group, bool use_small_hash) -> ()");
   m.impl("qsa_sparse_page4_plan_sm70", torch::kCUDA,
          &vllm_fn_sm70::qsa_sm70::qsa_sparse_page4_plan_sm70_out);
+}
+
+// This file is built into its own extension module, so the __constant__ table
+// nvfp4_codebook.cuh declares here is a separate copy from the one in _C, with
+// its own registrar list. Uploading through _C alone would leave prefill
+// decoding with the identity table forever -- which is silent, because identity
+// is exactly what an unpatched build does. The loader has to reach every module
+// that owns a table, so each one exports its own upload.
+TORCH_LIBRARY_FRAGMENT(vllm_sm70_fn_prefill, m) {
+  m.def("nvfp4_codebook_upload(int[16] half_bits, bool is_e2m1) -> int");
+}
+
+TORCH_LIBRARY_IMPL(vllm_sm70_fn_prefill, CUDA, m) {
+  m.impl(
+      "nvfp4_codebook_upload",
+      [](std::array<int64_t, 16> half_bits, bool is_e2m1) -> int64_t {
+        unsigned short bits[16];
+        for (int index = 0; index < 16; ++index) {
+          TORCH_CHECK(half_bits[index] >= 0 && half_bits[index] <= 0xffff,
+                      "nvfp4_codebook_upload: entry exceeds uint16");
+          bits[index] = static_cast<unsigned short>(half_bits[index]);
+        }
+        return vllm::sm70::nvfp4_codebook_upload(bits, is_e2m1);
+      });
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

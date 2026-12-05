@@ -19,6 +19,12 @@
 #include <cuda_fp16.h>
 #include <cstdlib>
 
+// Included before the anonymous namespace below: the codebook table is a
+// per-TU __constant__ declared at global scope, and nesting it inside an
+// anonymous namespace would give this TU a private copy that the uploader
+// could not reach through the shared registry.
+#include "nvfp4_codebook.cuh"
+
 namespace {
 
 __device__ __forceinline__ half2 fp8e4m3_to_half2(unsigned char b) {
@@ -72,17 +78,14 @@ __device__ __forceinline__ half2 group_scale(const uint8_t* sb, int g) {
 // positions; the 2^14 exponent re-bias is folded into the caller's
 // scale, so no extra multiply. Output half2 pairing is INTERLEAVED:
 // out[i] holds codes (i, i+4) of the 8-code word.
+//
+// The table in nvfp4_codebook.cuh stores level * 2^-14, which is exactly what
+// the bit trick produces, so the caller's folded-in re-bias stays correct under
+// either path. This is a MoE path and MoE experts are what a requantised
+// checkpoint changes, so it has to honour the table.
 __device__ __forceinline__ void dequant8_tm(unsigned q, half2 sc2p,
                                             half2 out[4]) {
-  constexpr unsigned S = 0x80008000u, EM = 0x0E000E00u;
-  unsigned v0 = ((q << 12) & S) | ((q << 9) & EM);
-  unsigned v1 = ((q << 8) & S) | ((q << 5) & EM);
-  unsigned v2 = ((q << 4) & S) | ((q << 1) & EM);
-  unsigned v3 = (q & S) | ((q >> 3) & EM);
-  out[0] = __hmul2(*reinterpret_cast<half2*>(&v0), sc2p);
-  out[1] = __hmul2(*reinterpret_cast<half2*>(&v1), sc2p);
-  out[2] = __hmul2(*reinterpret_cast<half2*>(&v2), sc2p);
-  out[3] = __hmul2(*reinterpret_cast<half2*>(&v3), sc2p);
+  vllm::sm70::nvfp4_codebook_decode8(q, sc2p, out);
 }
 
 // ---------------------------------------------------------------------------

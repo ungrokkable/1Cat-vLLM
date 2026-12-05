@@ -210,13 +210,23 @@ def load_codebook(model_dir: str | Path) -> Codebook | None:
     return _validate(manifest, path)
 
 
-# Three translation units decode NVFP4 expert weights today:
-# mxfp4_qpn_m1_sm70.cu (M=1), nvfp4_grouped_decode_sm70.cu (M=2..64) and
-# sm70_884_4.cu via transform.h (prefill). Each carries its own copy of the
-# table because the module is built without separable compilation. A fourth
-# decoder that forgot to register itself would otherwise show up as one path
-# silently decoding with E2M1 levels while two used the trained grid.
-MIN_DECODERS = 3
+# Four translation units inside `_C` decode NVFP4 expert weights:
+# mxfp4_qpn_m1_sm70.cu (M=1), nvfp4_grouped_decode_sm70.cu (grouped decode),
+# skinny_moe_qpn_sm70.cu (the SM70_SKINNY MoE path) and at least one
+# sm70_884_*.cu reached through transform.h. Each carries its own copy of the
+# table because the module is built without separable compilation.
+#
+# flashnext_prefill_sm70.cu is a fifth, but it lives in its own extension module
+# and is counted separately -- upload() raises if that module is loaded and
+# contributes nothing, so it does not need to be folded into this floor.
+#
+# v1.6.0 is the reason this number is not 3: it added flashnext_prefill_sm70.cu,
+# a prefill path covering num_tokens>=64 for exactly this model's shape, which
+# decoded with its own copy of the bit trick. The identity run cannot see a
+# missing decoder -- table and bit trick agree by construction there -- so a
+# stale floor is not a loud failure, it is a trained run whose null result means
+# nothing.
+MIN_DECODERS = 4
 
 # device index -> (sha256, decoders reached)
 _uploaded: dict[int, tuple[str, int]] = {}
@@ -382,8 +392,32 @@ def ensure_uploaded(model_dir: str | Path | None, device: "torch.device"):
     return codebook, decoders
 
 
+def _extra_codebook_modules() -> list[str]:
+    """Torch library namespaces, besides `_C`, that own a codebook table.
+
+    Each of these is a separate extension module, so each has its own
+    `__constant__` copy of the table and its own registrar list. Uploading only
+    through `_C` leaves them permanently on the identity table, which is
+    indistinguishable from an unpatched build -- the failure is silent, and it
+    lands on whichever path the missing module serves.
+
+    Loading the module is forced here rather than left to first use: these
+    modules register their ops lazily and the first use is in `apply()`, long
+    after weight processing, which is the only safe point to upload.
+    """
+    namespaces: list[str] = []
+    try:
+        from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
+
+        if has_sm70_flashnext_prefill_ops():
+            namespaces.append("vllm_sm70_fn_prefill")
+    except Exception:  # pragma: no cover - absent optional module
+        logger.debug("sm70 flashnext prefill ops unavailable", exc_info=True)
+    return namespaces
+
+
 def upload(codebook: Codebook) -> tuple[bool, int]:
-    """Pushes the table to the device.
+    """Pushes the table to every device and every module that owns one.
 
     Returns ``(is_e2m1, decoders_updated)``. Call once per process, before CUDA
     graph capture. Constant memory cannot be rewritten while a graph is
@@ -399,10 +433,33 @@ def upload(codebook: Codebook) -> tuple[bool, int]:
         raise RuntimeError("a CUDA device is required to upload a codebook")
     bits = half_bits(codebook.magnitudes)
     is_e2m1 = codebook.is_e2m1
-    updated = int(torch.ops._C.sm70_nvfp4_codebook_upload(bits, is_e2m1))
-    if updated < 1:
-        raise RuntimeError(
-            f"nvfp4 codebook: upload reached {updated} decoders; expected at "
-            "least one. The weights would decode with the wrong levels."
-        )
+
+    targets: list[tuple[str, str]] = [("_C", "sm70_nvfp4_codebook_upload")]
+    targets += [(ns, "nvfp4_codebook_upload")
+                for ns in _extra_codebook_modules()]
+
+    updated = 0
+    for namespace, op_name in targets:
+        ns = getattr(torch.ops, namespace, None)
+        op = getattr(ns, op_name, None) if ns is not None else None
+        if op is None:
+            # The module is loaded (we only list it if so) but has no upload op,
+            # which means it was built from a tree without this patch. Serving
+            # anyway would decode that module's path with E2M1 levels.
+            raise RuntimeError(
+                f"nvfp4 codebook: torch.ops.{namespace}.{op_name} is missing even "
+                "though the module is loaded. That extension was built without "
+                "the codebook patch, so its decode path would use E2M1 levels "
+                "against weights requantised for the trained grid."
+            )
+        reached = int(op(bits, is_e2m1))
+        if reached < 1:
+            raise RuntimeError(
+                f"nvfp4 codebook: upload through {namespace} reached {reached} "
+                "decoders; expected at least one. The weights would decode with "
+                "the wrong levels."
+            )
+        logger.debug("nvfp4 codebook: %s reached %d decoder(s)", namespace, reached)
+        updated += reached
+
     return is_e2m1, updated
