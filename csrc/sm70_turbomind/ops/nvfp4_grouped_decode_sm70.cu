@@ -8,6 +8,7 @@
 #include <torch/library.h>
 #include <torch/types.h>
 #include "sm70_router.cuh"
+#include "nvfp4_codebook.cuh"
 
 namespace {
 constexpr int kMaxTokens = 64;
@@ -63,14 +64,12 @@ __global__ void plan_kernel(const int32_t* ids, int32_t* rows, int32_t* experts,
 
 __device__ __forceinline__ void decode(unsigned packed, half2 scale,
                                        half2* out) {
-  constexpr unsigned sign = 0x80008000u, em = 0x0e000e00u;
-  unsigned v[4] = {((packed << 12) & sign) | ((packed << 9) & em),
-                   ((packed << 8) & sign) | ((packed << 5) & em),
-                   ((packed << 4) & sign) | ((packed << 1) & em),
-                   (packed & sign) | ((packed >> 3) & em)};
-#pragma unroll
-  for (int i = 0; i < 4; ++i)
-    out[i] = __hmul2(*reinterpret_cast<half2*>(v + i), scale);
+  // Delegates so the M=1 path, this one and the TurboMind prefill converter all
+  // read one table. With no codebook uploaded the flag keeps the original bit
+  // trick verbatim, so the shipped path is bit-identical. The table carries the
+  // 2^-14 that `nvfp4_clamp_hmma_scale` and `nvfp4_strict_hmma_scale` cancel
+  // with 0x7400, so neither of those may change -- see ops/nvfp4_codebook.cuh.
+  vllm::sm70::nvfp4_codebook_decode8(packed, scale, out);
 }
 
 __device__ __forceinline__ half nvfp4_clamp_hmma_scale(half prepared) {

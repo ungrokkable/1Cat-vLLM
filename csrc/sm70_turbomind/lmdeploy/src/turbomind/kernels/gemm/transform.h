@@ -11,6 +11,11 @@
 #include "src/turbomind/kernels/gemm/tiled_mma.h"
 #include "src/turbomind/kernels/gemm/types.h"
 
+// The shared NVFP4 codebook lives in the SM70 ops tree. Reached relatively for
+// the same reason epilogue.h reaches csrc/ relatively: the lmdeploy include root
+// does not cover csrc/sm70_turbomind/ops.
+#include "../../../../../ops/nvfp4_codebook.cuh"
+
 namespace turbomind::gemm {
 
 struct Transform_Default {
@@ -132,6 +137,45 @@ struct Transform_HMMA_SIMT_B {
           (half2&)decoded[i + j * 2] =
               __hsub2((const half2&)halves, (const half2&)magic);
         }
+      }
+      return decoded;
+    } else if constexpr (std::is_same_v<D, fp4_e2m1_t> &&
+                         std::is_same_v<F, half>) {
+      // NVFP4 routed-expert weights reach prefill here, via Config_NVF4 and the
+      // batch-supply variant of it. Two neighbours deliberately do not:
+      //   * dense NVFP4 runs Transform_HMMA_SIMT_B_PrescaledE2M1,
+      //     selected by DispatchPolicy::kSm70Nvfp4Prescaled;
+      //   * fp4 KV cache calls ConvertKvCache<fp4_e2m1_t, half> directly rather
+      //     than going through this functor.
+      // So routing this one branch through the codebook table changes expert
+      // weights and nothing else.
+      //
+      // KNOWN SCOPE LIMIT: Config_MXF4 also names this functor, and the decode
+      // cannot tell the two apart because it does not see the scale type. An
+      // MXFP4 checkpoint loaded alongside an NVFP4 codebook sidecar would decode
+      // its weights through the trained grid. The two formats never coexist in
+      // one checkpoint, and the branch is inert until a sidecar clears
+      // kNvfp4CodebookIsE2M1, so this is latent rather than live -- but tightening
+      // it to a dedicated functor is the right fix if MXFP4 ever matters here.
+      static_assert(N % 8 == 0);
+      Array<F, N> decoded;
+      // The table holds level * 2^-14, so the multiply below restores natural
+      // range exactly as cvt_f16x8_e2m1 does for the bit trick. That keeps the
+      // group scales, which apply_dequant multiplies in as plain halves,
+      // untouched.
+      constexpr uint32_t e = (15U - 1U + 15U) << 10U;
+      constexpr uint32_t ee = e << 16U | e;
+      PRAGMA_UNROLL
+      for (int i = 0; i < N; i += 8) {
+        Array<uint32_t, 4> words;
+        vllm::sm70::nvfp4_codebook_words8((const uint32_t&)data[i], &words[0]);
+        PRAGMA_UNROLL
+        for (int j = 0; j < 4; ++j) {
+          asm volatile("mul.f16x2 %0, %1, %2;"
+                       : "=r"(words[j])
+                       : "r"(words[j]), "r"(ee));
+        }
+        (Array<F, 8>&)decoded[i] = (const Array<F, 8>&)words;
       }
       return decoded;
     } else {

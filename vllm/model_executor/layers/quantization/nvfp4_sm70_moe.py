@@ -834,6 +834,22 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             )
         if not hasattr(torch.ops._moe_C, "moe_permute_with_scratch"):
             raise RuntimeError("SM70 NVFP4 MoE requires graph-safe MoE permute ops.")
+        # A checkpoint requantised onto a trained 16-level grid ships a
+        # nvfp4-codebook.json sidecar; the kernel table has to be swapped before
+        # any expert weight is decoded, and constant memory cannot be rewritten
+        # during CUDA graph capture, so weight processing is the last safe
+        # point. Absent sidecar means plain E2M1 and changes nothing.
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is not None:
+            from vllm.model_executor.layers.nvfp4_codebook import (
+                ensure_uploaded,
+                resolve_model_dir,
+            )
+
+            ensure_uploaded(
+                resolve_model_dir(vllm_config.model_config.model),
+                layer.w13_weight.device,
+            )
         if self.moe.has_bias:
             raise NotImplementedError("SM70 NVFP4 MoE does not support expert bias.")
         if layer.activation != MoEActivation.SILU:
