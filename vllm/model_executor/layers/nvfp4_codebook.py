@@ -210,22 +210,33 @@ def load_codebook(model_dir: str | Path) -> Codebook | None:
     return _validate(manifest, path)
 
 
-# Four translation units inside `_C` decode NVFP4 expert weights:
-# mxfp4_qpn_m1_sm70.cu (M=1), nvfp4_grouped_decode_sm70.cu (grouped decode),
-# skinny_moe_qpn_sm70.cu (the SM70_SKINNY MoE path) and at least one
-# sm70_884_*.cu reached through transform.h. Each carries its own copy of the
-# table because the module is built without separable compilation.
+# Sixteen translation units reach the table, because `transform.h` includes
+# `nvfp4_codebook.cuh` and a lot of the SM70 tree includes `transform.h`. The
+# module is built without separable compilation, so each one carries its own copy
+# of the `__constant__`: fifteen inside `_C` (mxfp4_qpn_m1, nvfp4_grouped_decode
+# and skinny_moe_qpn directly; sm70_884_4/8/16 and awq_sm70_gemm through
+# config_sm70_s884.h; seven gguf_* files through transform.h or the gguf headers
+# that include it) and one inside `_sm70_flashnext_prefill_C`.
 #
-# flashnext_prefill_sm70.cu is a fifth, but it lives in its own extension module
-# and is counted separately -- upload() raises if that module is loaded and
-# contributes nothing, so it does not need to be folded into this floor.
+# Sixteen is the ceiling, not the expectation. A TU only registers if something in
+# it actually calls the decode, so the count the loader sees lands somewhere
+# between this floor and that ceiling -- which is why this is a floor and the
+# loader warns rather than asserts on the exact number.
 #
-# v1.6.0 is the reason this number is not 3: it added flashnext_prefill_sm70.cu,
-# a prefill path covering num_tokens>=64 for exactly this model's shape, which
+# Four is the floor because those four are the NVFP4 expert path and are certain
+# to be present: mxfp4_qpn_m1, nvfp4_grouped_decode and skinny_moe_qpn in `_C`,
+# plus flashnext_prefill in its own module, which upload() checks separately
+# rather than folding into this number.
+#
+# v1.6.0 is the reason the floor is not 3: it added flashnext_prefill_sm70.cu, a
+# prefill path covering num_tokens>=64 for exactly this model's shape, which
 # decoded with its own copy of the bit trick. The identity run cannot see a
 # missing decoder -- table and bit trick agree by construction there -- so a
 # stale floor is not a loud failure, it is a trained run whose null result means
 # nothing.
+#
+# Run tools/table_inventory.py after any CMakeLists or include-graph change to
+# re-derive the ceiling.
 MIN_DECODERS = 4
 
 # device index -> (sha256, decoders reached)
