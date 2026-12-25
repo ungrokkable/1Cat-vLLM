@@ -1,0 +1,30 @@
+{
+ "tensors": {
+  "fixture.expert.gate_proj.weight": {
+   "shape": [
+    64,
+    2560
+   ],
+   "sha256_f16": "ae8891d985a8c6bf352470b15a99b45a38f06b8f1841980f6202289c92af2f9d",
+   "sum_f16": 0.4137239456176758,
+   "sha256_f16_reference": "ae8891d985a8c6bf352470b15a99b45a38f06b8f1841980f6202289c92af2f9d",
+   "fp16_ties_vs_reference": 0,
+   "snr_db": 22.548749633196365,
+   "snr_db_encoder": 22.548821796774465,
+   "bp": 4.2604736328125
+  },
+  "fixture.attn.in_proj_a.weight": {
+   "shape": [
+    48,
+    2560
+   ],
+   "sha256_f16": "30f944907e141a46154ece4815aeca204624a127a2f429849663d7cd0a0f3733",
+   "sum_f16": 32.89444422721863,
+   "sha256_f16_reference": "16df53530d83ce97208b80304e6f7b65e7a0c446fb3ee42bd01b3bc8f3f0f77a",
+   "fp16_ties_vs_reference": 32,
+   "snr_db": 31.06092659013259,
+   "snr_db_encoder": 31.05990800564269,
+   "bp": 5.886263020833334
+  }
+ }
+}

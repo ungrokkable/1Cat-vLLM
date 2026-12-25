@@ -15,6 +15,9 @@ from vllm.config import ModelConfig
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
+from vllm.model_executor.layers.vaq import (
+    wrap_weights_iterator as wrap_vaq_weights_iterator,
+)
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.direct_io import (
     decoder_layer_filter,
@@ -353,7 +356,7 @@ class DefaultModelLoader(BaseModelLoader):
         )
 
     def _get_weights_iterator(
-        self, source: "Source"
+        self, source: "Source", vaq_dtype: torch.dtype | None = None
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -453,6 +456,15 @@ class DefaultModelLoader(BaseModelLoader):
 
         if self.counter_before_loading_weights == 0.0:
             self.counter_before_loading_weights = time.perf_counter()
+        # VAQ checkpoints store weights as entropy-coded byte streams; decode
+        # them back to the model's dtype here so every model's load_weights()
+        # and every kernel path below it stay untouched.  Decoding straight to
+        # the target dtype matters: rounding a bf16 model's weights through fp16
+        # first would impose a second rounding the encoder never accounted for.
+        # No-op unless hf_folder has a vaq.json sidecar.
+        weights_iterator = wrap_vaq_weights_iterator(
+            weights_iterator, hf_folder,
+            out_dtype=vaq_dtype or torch.float16)
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 
@@ -519,6 +531,9 @@ class DefaultModelLoader(BaseModelLoader):
             skip_weight = lambda name: caller_skip(name) or model_skip(name)  # noqa: E731
         elif skip_weight is None:
             skip_weight = model_skip
+        # VAQ decodes to whatever the model will actually hold, so a bf16
+        # checkpoint does not detour through fp16 on the way in.
+        vaq_dtype = model_config.dtype
         primary_weights = DefaultModelLoader.Source(
             model_config.model,
             model_config.revision,
@@ -528,14 +543,14 @@ class DefaultModelLoader(BaseModelLoader):
             skip_weight=skip_weight,
             map_weight=getattr(model, "map_checkpoint_weight", None),
         )
-        yield from self._get_weights_iterator(primary_weights)
+        yield from self._get_weights_iterator(primary_weights, vaq_dtype)
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source],
             getattr(model, "secondary_weights", ()),
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(source)
+            yield from self._get_weights_iterator(source, vaq_dtype)
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(

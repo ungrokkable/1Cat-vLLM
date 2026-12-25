@@ -1,0 +1,579 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU-only tests for the VAQ decoder.
+
+VAQ is a checkpoint container format: a weight arrives as four byte streams
+plus a ``vaq.json`` describing the entropy container that produced them, and
+the loader rebuilds it while it streams off disk. There is no quantized kernel
+to route to and nothing here needs a GPU, so these tests run everywhere.
+
+The fixture under ``data/vaq/`` comes from ``tools/vaq_make_fixture.py``, which
+encodes two real Qwen3.8-Flash-Next BF16 tensors -- one per shipped container --
+and commits the sources as well, so SNR is measured against what was actually
+quantised rather than against a number the encoder wrote about itself.
+"""
+
+import hashlib
+import json
+import math
+import os
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from torch.nn.parameter import Parameter
+
+from vllm.model_executor.layers.quantization import (
+    QUANTIZATION_METHODS,
+    get_quantization_config,
+)
+from vllm.model_executor.layers.quantization.vaq import VaqConfig
+from vllm.model_executor.layers.vaq import (
+    SIDECAR_NAME,
+    STREAM_SUFFIXES,
+    VaqError,
+    VaqPayload,
+    VaqSpec,
+    dequant,
+    json_sha,
+    load_sidecar,
+    load_vaq_manifest,
+    unpack_bits,
+    unpack_fixed,
+    validate_sidecar,
+    wrap_weights_iterator,
+)
+
+HERE = os.path.dirname(__file__)
+DATA = os.path.join(HERE, "data", "vaq")
+PAYLOAD = os.path.join(DATA, "vaq-payload.safetensors")
+SIDECAR = os.path.join(DATA, SIDECAR_NAME)
+EXPECTED = json.load(open(os.path.join(DATA, "expected.json")))["tensors"]
+
+MANIFEST, CONTAINERS = load_vaq_manifest(DATA)
+
+
+def _streams():
+    from safetensors.torch import load_file
+
+    return load_file(PAYLOAD)
+
+
+def _coded_entries():
+    """The fixture's stream entries, minus the committed source tensors."""
+    return [(n, t) for n, t in _streams().items() if not n.endswith(".source")]
+
+
+def _source(name: str) -> torch.Tensor:
+    """The committed pre-quantisation tensor, widened from BF16 bits to fp32.
+
+    ``view``, not ``to``: the tensor is stored as BF16, so torch hands back a
+    real bfloat16 tensor and a numeric cast would convert 0.003 to 0.
+    """
+    bits = _streams()[f"{name}.source"].view(torch.uint16).to(torch.int32)
+    return (bits << 16).view(torch.float32)
+
+
+def _decode_all(out_dtype=torch.float16):
+    """Decode the fixture through the production path: the weight-iterator hook."""
+    return dict(wrap_weights_iterator(_coded_entries(), DATA,
+                                      out_dtype=out_dtype))
+
+
+def _payload(name: str) -> VaqPayload:
+    s = _streams()
+    return VaqPayload(s[f"{name}.vaq_codes"], s[f"{name}.vaq_index"],
+                      s[f"{name}.vaq_scale"], s[f"{name}.vaq_meta"])
+
+
+def _snr(original: torch.Tensor, rec: torch.Tensor) -> float:
+    original, rec = original.double(), rec.double()
+    return 10.0 * math.log10(float((original**2).sum())
+                             / float(((original - rec)**2).sum()))
+
+
+# ---------------------------------------------------------------------------
+# spec
+# ---------------------------------------------------------------------------
+
+
+def test_spec_parses_both_shipped_containers():
+    expert = VaqSpec.parse("(64, 4, 4: [(3:1), (4:3)])")
+    attn = VaqSpec.parse("(64, 4, 4: [(5:2), (6:2)])")
+    assert (expert.S, expert.N, expert.K, expert.Q) == (64, 4, 4, 4)
+    assert (attn.S, attn.N, attn.K, attn.Q) == (64, 4, 4, 5)
+    assert expert.nsub_per_block == 16
+    # Region widths expand into a per-curve ladder, in region order.
+    assert list(expert.width_of_curve) == [3, 4, 4, 4]
+    assert list(attn.width_of_curve) == [5, 5, 6, 6]
+
+
+def test_spec_rate_identity_matches_measured_rate():
+    """b/p = idx/N + sum_r f_r*w_r + Q/S, against the bytes actually on disk.
+
+    Asserting the identity at invented occupancies would only restate the
+    formula; using each fixture tensor's own recorded region fractions and its
+    own packed stream length makes it a check on the encoder too.
+    """
+    streams = _streams()
+    for name, want in EXPECTED.items():
+        info = MANIFEST["tensors"][name]
+        spec = CONTAINERS[info["container"]].spec
+        nitem = int(np.prod(info["shape"]))
+        used = sum(streams[f"{name}.vaq_{s}"].numel()
+                   for s in ("codes", "index", "scale"))
+        predicted = spec.rate(info["fracs"])
+        on_disk = 8 * used / nitem
+        # Byte rounding can only push the packed rate up, and by less than the
+        # three stream terminations' worth of slack.
+        assert predicted <= on_disk < predicted + 24.0 / nitem, (name, predicted, on_disk)
+        assert want["bp"] == pytest.approx(predicted, abs=1e-9), name
+
+
+def test_spec_rate_identity_is_independent_of_occupancy_shape():
+    """The identity is linear in the occupancies, and they must sum to one."""
+    expert = VaqSpec.parse("(64, 4, 4: [(3:1), (4:3)])")
+    attn = VaqSpec.parse("(64, 4, 4: [(5:2), (6:2)])")
+    assert (expert.S, expert.N, expert.K, expert.Q, expert.idx) == (64, 4, 4, 4, 2)
+    assert (attn.S, attn.N, attn.K, attn.Q, attn.idx) == (64, 4, 4, 5, 2)
+    # All-low-region and all-high-region bracket everything in between.
+    assert expert.rate([1.0, 0.0]) < expert.rate([0.0, 1.0])
+    assert attn.rate([1.0, 0.0]) < attn.rate([0.0, 1.0])
+    assert expert.rate([1.0, 0.0]) == pytest.approx(2 / 4 + 3 + 4 / 64)
+    assert attn.rate([0.0, 1.0]) == pytest.approx(2 / 4 + 6 + 5 / 64)
+    with pytest.raises(VaqError):
+        expert.rate([0.5])
+
+
+def test_spec_rejects_malformed_strings():
+    for bad in ("(64, 4, 3: [(3:1)])", "(0, 4, 4: [(3:1), (4:3)])", "nonsense"):
+        with pytest.raises(Exception):
+            VaqSpec.parse(bad)
+
+
+# ---------------------------------------------------------------------------
+# bit unpacking
+# ---------------------------------------------------------------------------
+
+
+def _pack_bits(values, widths):
+    """LSB-first packer, restated here so the decoder is pinned against an
+    independent implementation rather than against its own encoder."""
+    buf = bytearray((sum(widths) + 7) // 8)
+    pos = 0
+    for value, width in zip(values, widths):
+        for b in range(width):
+            if (value >> b) & 1:
+                buf[(pos + b) >> 3] |= 1 << ((pos + b) & 7)
+        pos += width
+    return torch.frombuffer(bytes(buf), dtype=torch.uint8)
+
+
+def test_unpack_bits_round_trips_arbitrary_widths():
+    g = torch.Generator().manual_seed(11)
+    for _ in range(20):
+        n = int(torch.randint(1, 400, (1,), generator=g))
+        widths = torch.randint(1, 9, (n,), generator=g, dtype=torch.long)
+        values = (torch.rand(n, generator=g) * 2.0**widths.float()).floor().long()
+        values = torch.minimum(values, (1 << widths) - 1)
+        buf = _pack_bits(values.tolist(), widths.tolist())
+        assert torch.equal(unpack_bits(buf, widths, n), values)
+
+
+def test_unpack_fixed_matches_the_variable_width_path():
+    buf = torch.tensor([0b10110100, 0b00001111], dtype=torch.uint8)
+    widths = torch.full((4,), 4, dtype=torch.long)
+    assert torch.equal(unpack_fixed(buf, 4, 4), unpack_bits(buf, widths, 4))
+
+
+def test_unpack_bits_rejects_streams_that_are_too_short():
+    widths = torch.full((100,), 7, dtype=torch.long)
+    with pytest.raises(VaqError, match="needed for"):
+        unpack_bits(torch.zeros(4, dtype=torch.uint8), widths, 100)
+
+
+def test_unpack_bits_rejects_widths_above_the_format_cap():
+    with pytest.raises(VaqError, match="widths above"):
+        unpack_bits(torch.zeros(8, dtype=torch.uint8),
+                    torch.full((4,), 9, dtype=torch.long), 4)
+
+
+# ---------------------------------------------------------------------------
+# sidecar validation
+# ---------------------------------------------------------------------------
+
+
+def test_sidecar_loads_and_covers_both_containers():
+    raw, containers = load_sidecar(SIDECAR)
+    assert raw["format"] == "vaq-v1"
+    assert set(containers) >= {"expert", "attn"}
+    for cont in containers.values():
+        assert len(cont.curves) == cont.spec.K
+        assert len(cont.thresholds) == len(cont.spec.regions) - 1
+        for curve in cont.curves:
+            assert all(b > a for a, b in zip(curve, curve[1:]))
+
+
+def test_sidecar_rejects_a_tampered_payload():
+    raw, _ = load_sidecar(SIDECAR)
+    raw["tensors"][next(iter(raw["tensors"]))]["snr_db"] += 1.0
+    with pytest.raises(ValueError, match="sha256"):
+        validate_sidecar(raw)
+
+
+def test_sidecar_rejects_an_unknown_format_tag():
+    raw, _ = load_sidecar(SIDECAR)
+    raw["format"] = "vaq-v0"
+    with pytest.raises(ValueError, match="vaq-v0"):
+        validate_sidecar(raw)
+
+
+def _resign(raw: dict) -> dict:
+    """Re-seal a tampered manifest so the integrity gate stops it *after* the semantic check.
+
+    ``validate_sidecar`` verifies the digest before it looks at any curve, so a
+    test that wants a specific rejection has to get past the digest first.
+    """
+    raw["sha256"] = json_sha(raw)
+    return raw
+
+
+def test_sidecar_admits_a_fused_moe_shape():
+    """A fused ``[E, out, in]`` expert tensor is one VAQ entry, not E of them.
+
+    Scale blocks are contiguous S-wide runs along the last axis and rows never
+    interact, so folding the leading axes is exact and ``dequant`` decodes any
+    rank. The manifest gate still required rank 2, which refused every real MoE
+    checkpoint -- including every expert tensor this format was built for. It
+    was caught by round-tripping a converted checkpoint, not by the fixture,
+    because the fixture only ever stored matrices.
+    """
+    raw, _ = load_sidecar(SIDECAR)
+    name = next(iter(raw["tensors"]))
+    raw["tensors"][name]["shape"] = [512, 1280, 2560]
+    validate_sidecar(_resign(raw))
+
+
+def test_sidecar_rejects_a_rank_one_shape():
+    """A vector has no scale blocks, so it cannot be a VAQ tensor at all."""
+    raw, _ = load_sidecar(SIDECAR)
+    name = next(iter(raw["tensors"]))
+    raw["tensors"][name]["shape"] = [2560]
+    with pytest.raises(ValueError, match=r"rank >= 2"):
+        validate_sidecar(_resign(raw))
+
+
+def test_sidecar_rejects_a_non_positive_dimension():
+    raw, _ = load_sidecar(SIDECAR)
+    name = next(iter(raw["tensors"]))
+    raw["tensors"][name]["shape"] = [0, 2560]
+    with pytest.raises(ValueError, match="non-positive"):
+        validate_sidecar(_resign(raw))
+
+
+def test_sidecar_rejects_levels_that_do_not_increase():
+    raw, _ = load_sidecar(SIDECAR)
+    raw["containers"]["expert"]["curves"][0][1] = raw["containers"]["expert"]["curves"][0][0]
+    with pytest.raises(ValueError, match="strictly increase"):
+        validate_sidecar(_resign(raw))
+
+
+def test_sidecar_rejects_levels_the_decode_table_cannot_hold():
+    """A level that flushes to zero in float32 silently deletes a reconstruction.
+
+    The manifest carries float64 and the decode table is float32, so ordinary
+    rounding is expected and harmless (see the bound test). Underflow is not:
+    the code still decodes, it just decodes to the wrong value forever.
+    """
+    raw, _ = load_sidecar(SIDECAR)
+    curve = raw["containers"]["expert"]["curves"][0]
+    curve[0] = 1e-50                            # still ordered, still positive
+    assert curve[0] < curve[1]
+    with pytest.raises(ValueError, match="underflows float32"):
+        validate_sidecar(_resign(raw))
+
+
+def test_sidecar_rejects_subnormal_levels():
+    """A subnormal float32 level has lost its significant bits, not just its last one."""
+    raw, _ = load_sidecar(SIDECAR)
+    curve = raw["containers"]["expert"]["curves"][0]
+    curve[0] = 1e-42                            # float32 subnormal, not zero
+    with pytest.raises(ValueError, match="subnormal"):
+        validate_sidecar(_resign(raw))
+
+
+def test_shipped_levels_round_to_float32_within_one_ulp():
+    """The float64 -> float32 table rounding is the format's only codebook rounding.
+
+    It has to stay negligible against a 3-6 bit codebook, and it is bounded by
+    half a float32 ulp. If a future container stores levels that need more than
+    that, the decode table is no longer the table the encoder fitted.
+    """
+    for name, cont in CONTAINERS.items():
+        table = cont.level_table(torch.device("cpu"))
+        assert table.dtype == torch.float32
+        for ci, mags in enumerate(cont.curves):
+            for li, v in enumerate(mags):
+                got = table[sum(len(m) for m in cont.curves[:ci]) + li].item()
+                assert abs(got - v) <= 2.0 ** -24 * abs(v), (name, ci, li, v, got)
+
+
+# ---------------------------------------------------------------------------
+# decode
+# ---------------------------------------------------------------------------
+
+
+def test_decode_matches_the_committed_fixture():
+    out = _decode_all()
+    assert set(out) == set(EXPECTED)
+    for name, want in EXPECTED.items():
+        got = out[name]
+        assert got.dtype == torch.float16
+        assert tuple(got.shape) == tuple(MANIFEST["tensors"][name]["shape"])
+        raw = got.contiguous().view(torch.uint16).numpy()
+        assert hashlib.sha256(raw.tobytes()).hexdigest() == want["sha256_f16"], name
+        # The reference codec multiplies in float64 and this decoder in float32,
+        # so the two can straddle an fp16 tie. That is a property of the format,
+        # not a bug -- but it has to stay a rounding of one unit on a handful of
+        # elements, or something real has drifted.
+        assert want["fp16_ties_vs_reference"] <= raw.size // 1000, name
+        assert want["sha256_f16_reference"] != want["sha256_f16"] or \
+            want["fp16_ties_vs_reference"] == 0, name
+
+
+def test_decode_recovers_the_recorded_snr_against_the_source():
+    """The real gate: SNR against the tensor that was actually quantised.
+
+    A wrong curve table, a wrong scale family, or a one-bit bitstream shift all
+    survive every structural check above and cannot survive this one.
+    """
+    out = _decode_all()
+    for name, want in EXPECTED.items():
+        original = _source(name)
+        assert out[name].shape == original.shape
+        assert _snr(original, out[name]) == pytest.approx(want["snr_db"],
+                                                          abs=0.05), name
+
+
+@pytest.mark.parametrize("chunk", [1, 3, 4096, 1 << 20])
+def test_dequant_is_bit_identical_across_chunk_sizes(chunk):
+    """Chunking the decode is a memory fix, so it must not move a single bit.
+
+    The reference decoder's intermediates are one int64 per item, and a fused
+    ``[512, 1280, 2560]`` expert needed well over 100 GB of them in one shot --
+    the OOM killer killed a real converted checkpoint at load time. Walking row
+    chunks instead means the code stream's bit position has to be carried across
+    chunk boundaries, and it is only computable from the index stream, so an
+    off-by-one in that carry is exactly the failure this pins. A chunk of one row
+    is included because it maximises the number of carries.
+    """
+    streams = _streams()
+    for name, info in MANIFEST["tensors"].items():
+        cont = CONTAINERS[info["container"]]
+        payload = VaqPayload(streams[f"{name}.vaq_codes"], streams[f"{name}.vaq_index"],
+                             streams[f"{name}.vaq_scale"], streams[f"{name}.vaq_meta"])
+        shape = tuple(info["shape"])
+        whole = dequant(payload, cont, shape, out_dtype=torch.float32, chunk_items=0)
+        part = dequant(payload, cont, shape, out_dtype=torch.float32, chunk_items=chunk)
+        assert torch.equal(whole, part), (name, chunk)
+
+
+def test_unpack_bits_bit_offset_agrees_with_a_full_pass():
+    """Reading a suffix from an arbitrary bit must equal skipping it in a full pass.
+
+    ``dequant`` relies on this to decode row chunks, and the code stream's widths
+    vary per item, so the offset is a bit position rather than a byte position
+    for every chunk after the first.
+    """
+    g = torch.Generator().manual_seed(7)
+    widths = torch.randint(1, 9, (512,), generator=g, dtype=torch.long)
+    vals = torch.randint(0, 256, (512,), generator=g, dtype=torch.long) & ((1 << widths) - 1)
+    buf = _pack_bits(vals.tolist(), widths.tolist())
+    assert torch.equal(unpack_bits(buf, widths, 512), vals)
+    for cut in (1, 17, 63, 64, 255, 511):
+        tail = unpack_bits(buf, widths[cut:], 512 - cut,
+                           bit_offset=int(widths[:cut].sum()))
+        assert torch.equal(tail, vals[cut:]), cut
+
+
+def test_decode_rate_matches_the_recorded_bits_per_item():
+    streams = _streams()
+    for name, want in EXPECTED.items():
+        nitem = int(np.prod(MANIFEST["tensors"][name]["shape"]))
+        used = sum(streams[f"{name}.vaq_{s}"].numel()
+                   for s in ("codes", "index", "scale"))
+        # Packed streams are byte-rounded, so the on-disk rate can only be at
+        # or above the encoder's own count, and never by much.
+        assert want["bp"] - 1e-9 <= 8 * used / nitem <= want["bp"] + 0.05
+
+
+def test_dequant_agrees_with_the_iterator():
+    """Same answer whether reached through the hook or called directly."""
+    out = _decode_all()
+    for name in EXPECTED:
+        info = MANIFEST["tensors"][name]
+        direct = dequant(_payload(name), CONTAINERS[info["container"]],
+                         tuple(info["shape"]))
+        assert torch.equal(direct, out[name])
+
+
+def test_dequant_fuses_leading_axes_for_stacked_moe_tensors():
+    """A fused MoE tensor ``[E, out, K]`` decodes as the folded ``[E*out, K]``.
+
+    Real checkpoints store all 512 experts of a layer in one tensor, so this is
+    the shape the converter actually emits. Scale blocks run along the last axis
+    and rows never interact, so folding is exact -- and if it were not, every
+    expert after the first would decode against the wrong scales.
+    """
+    name = next(iter(EXPECTED))
+    info = MANIFEST["tensors"][name]
+    rows, cols = info["shape"]
+    cont = CONTAINERS[info["container"]]
+    flat = dequant(_payload(name), cont, (rows, cols))
+    for e in (1, 2, 8):
+        if rows % e:
+            continue
+        stacked = dequant(_payload(name), cont, (e, rows // e, cols))
+        assert stacked.shape == (e, rows // e, cols)
+        assert torch.equal(stacked.reshape(rows, cols), flat)
+
+
+def test_dequant_rejects_a_trailing_dim_that_is_not_a_multiple_of_s():
+    name = next(iter(EXPECTED))
+    info = MANIFEST["tensors"][name]
+    with pytest.raises(VaqError, match="not a multiple of S"):
+        dequant(_payload(name), CONTAINERS[info["container"]],
+                (info["shape"][0], info["shape"][1] - 1))
+
+
+def test_payload_requires_all_four_streams():
+    name = next(iter(EXPECTED))
+    partial = {k: v for k, v in _streams().items()
+               if k.startswith(f"{name}.") and not k.endswith(".vaq_scale")}
+    with pytest.raises(VaqError, match="missing VAQ streams"):
+        VaqPayload.from_checkpoint(name, partial)
+
+
+def test_payload_rejects_a_truncated_meta_stream():
+    with pytest.raises(VaqError, match="vaq_meta is 5 bytes"):
+        VaqPayload(
+            torch.zeros(4, dtype=torch.uint8),
+            torch.zeros(1, dtype=torch.uint8),
+            torch.zeros(1, dtype=torch.uint8),
+            torch.zeros(3, dtype=torch.uint8),
+        )
+
+
+# ---------------------------------------------------------------------------
+# weight-iterator hook
+# ---------------------------------------------------------------------------
+
+
+def test_iterator_decodes_vaq_entries_and_passes_everything_else_through():
+    passthrough = {"some.norm.weight": torch.ones(8), "other.bias": torch.zeros(3)}
+    out = dict(wrap_weights_iterator(_coded_entries() + list(passthrough.items()),
+                                     DATA))
+
+    for key, value in passthrough.items():
+        assert key in out and torch.equal(out[key], value)
+    assert set(k for k in out if k in EXPECTED) == set(EXPECTED)
+    # The raw streams must not leak into the model's namespace.
+    assert not [k for k in out
+                if any(k.endswith(s) for s in STREAM_SUFFIXES)
+                or k.endswith(".source")]
+
+
+def test_iterator_is_order_independent():
+    """One tensor's streams can land in different shards, in any order."""
+    entries = _coded_entries()
+    forward = dict(wrap_weights_iterator(entries, DATA))
+    backward = dict(wrap_weights_iterator(list(reversed(entries)), DATA))
+    for name in forward:
+        assert torch.equal(forward[name], backward[name])
+
+
+def test_iterator_fails_closed_on_a_missing_stream():
+    entries = [e for e in _coded_entries() if not e[0].endswith(".vaq_scale")]
+    with pytest.raises(VaqError, match="incomplete VAQ entries"):
+        list(wrap_weights_iterator(entries, DATA))
+
+
+def test_iterator_fails_closed_on_a_duplicate_stream():
+    entries = _coded_entries()
+    victim = next(n for n, _ in entries if n.endswith(".vaq_codes"))
+    with pytest.raises(VaqError, match="appeared twice"):
+        list(wrap_weights_iterator(entries + [(victim, torch.zeros(1))], DATA))
+
+
+def test_iterator_refuses_a_tensor_shipped_both_dense_and_coded():
+    entries = _coded_entries()
+    dense = next(n for n, _ in entries
+                 if n.endswith(".vaq_codes")).removesuffix(".vaq_codes")
+    with pytest.raises(VaqError, match="refusing to guess"):
+        list(wrap_weights_iterator(entries + [(dense, torch.zeros(1))], DATA))
+
+
+def test_iterator_is_a_noop_without_a_sidecar(tmp_path):
+    entries = [("a.weight", torch.ones(2)), ("b.weight", torch.zeros(2))]
+    assert [n for n, _ in wrap_weights_iterator(entries, tmp_path)] == [
+        "a.weight", "b.weight"]
+
+
+def test_iterator_honours_the_requested_dtype():
+    """A bf16 model must not be rounded through fp16 on the way in.
+
+    bf16 has fewer mantissa bits than the fp16 levels, so the double rounding
+    does cost a little accuracy -- the point of the test is that the loss is
+    bounded, which it only is if we rounded once and not twice.
+    """
+    out = dict(wrap_weights_iterator(_coded_entries(), DATA,
+                                     out_dtype=torch.bfloat16))
+    for name in EXPECTED:
+        assert out[name].dtype == torch.bfloat16
+        assert _snr(_source(name), out[name]) == pytest.approx(
+            EXPECTED[name]["snr_db"], abs=0.35), name
+
+
+# ---------------------------------------------------------------------------
+# config registration
+# ---------------------------------------------------------------------------
+
+
+def test_vaq_is_a_registered_quantization_method():
+    assert "vaq" in QUANTIZATION_METHODS
+    assert get_quantization_config("vaq") is VaqConfig
+    assert VaqConfig.get_name() == "vaq"
+    assert VaqConfig.get_config_filenames() == [SIDECAR_NAME]
+
+
+def test_vaq_config_is_inert_for_every_layer():
+    """Dequantisation happens at load, so no layer gets a quant method.
+
+    Returning None is what lets the model build unquantized and keep every
+    existing kernel; the whole integration strategy rests on it.
+    """
+    config = VaqConfig.from_config(json.load(open(SIDECAR)))
+    linear = torch.nn.Linear(4, 4)
+    linear.weight = Parameter(linear.weight)
+    assert config.get_quant_method(linear, "layers.0.self_attn.q_proj") is None
+    assert config.get_quant_method(torch.nn.LayerNorm(4), "norm") is None
+    assert config.get_quant_method(SimpleNamespace(), "whatever") is None
+
+
+def test_vaq_config_gates_capability_and_dtype():
+    assert VaqConfig.get_min_capability() == 70
+    assert set(VaqConfig.get_supported_act_dtypes()) >= {
+        torch.float16, torch.bfloat16}
+
+
+def test_vaq_config_never_overrides_an_explicit_choice():
+    assert VaqConfig.override_quantization_method(
+        {"quant_method": "fp8"}, "fp8") is None
+
+
+def test_vaq_config_rejects_a_broken_sidecar():
+    raw = json.load(open(SIDECAR))
+    raw["format"] = "vaq-v9"
+    with pytest.raises(ValueError, match="vaq-v9"):
+        VaqConfig.from_config(raw)
