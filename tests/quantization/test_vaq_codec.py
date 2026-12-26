@@ -32,6 +32,7 @@ from vllm.model_executor.layers.quantization.vaq import VaqConfig
 from vllm.model_executor.layers.vaq import (
     SIDECAR_NAME,
     STREAM_SUFFIXES,
+    VaqContainer,
     VaqError,
     VaqPayload,
     VaqSpec,
@@ -150,6 +151,39 @@ def test_spec_rejects_malformed_strings():
     for bad in ("(64, 4, 3: [(3:1)])", "(0, 4, 4: [(3:1), (4:3)])", "nonsense"):
         with pytest.raises(Exception):
             VaqSpec.parse(bad)
+
+
+def test_spec_honours_an_explicit_q_over_the_rule():
+    """What Q has to cover is the population's dynamic range, not its widths.
+
+    The shipped checkpoint encodes attention at Q=7 and both expert containers at
+    Q=5, neither of which the sec. 6 rule produces. The override has to survive
+    construction, and the rule has to stay reportable so an override is auditable.
+    """
+    plain = VaqSpec.parse("(64, 4, 4: [(6:2), (7:2)])")
+    assert (plain.Q, plain.q_rule) == (6, 6)
+    raised = VaqSpec.parse("(64, 4, 4: [(6:2), (7:2)])", q=7)
+    assert (raised.Q, raised.q_rule) == (7, 6)
+    # Q is rate: one extra scale bit per S items, and nothing else moves.
+    fracs = [0.5, 0.5]
+    assert raised.rate(fracs) - plain.rate(fracs) == pytest.approx(1 / 64)
+    assert list(raised.width_of_curve) == list(plain.width_of_curve)
+
+
+def test_spec_q_survives_the_sidecar_round_trip():
+    spec = VaqSpec.parse("(64, 4, 4: [(6:2), (7:2)])", q=7)
+    d = spec.to_dict()
+    assert d["q"] == 7
+    assert VaqSpec.from_dict(d).Q == 7
+    # A sidecar written before Q was recordable must still load, at the rule's value.
+    d.pop("q")
+    assert VaqSpec.from_dict(d).Q == 6
+
+
+def test_spec_rejects_a_q_the_codec_cannot_use():
+    for bad in (0, 1, -3):
+        with pytest.raises(VaqError):
+            VaqSpec.parse("(64, 4, 4: [(6:2), (7:2)])", q=bad)
 
 
 # ---------------------------------------------------------------------------
@@ -354,6 +388,43 @@ def test_decode_recovers_the_recorded_snr_against_the_source():
         assert out[name].shape == original.shape
         assert _snr(original, out[name]) == pytest.approx(want["snr_db"],
                                                           abs=0.05), name
+
+
+def test_decode_consumes_the_recorded_q():
+    """Q is load-bearing, not decorative.
+
+    Both committed fixture containers sit exactly at the sec. 6 rule's value, so a
+    decoder that re-derived Q from the region widths instead of reading `spec.Q`
+    would pass every other test in this file -- and would then read the scale stream
+    of the real checkpoint at the wrong stride, corrupting every weight in it, since
+    attention is stored at Q=7 and both expert containers at Q=5.
+
+    Both directions are checked because they fail differently, and the difference is
+    the point. Widening the stride asks the scale stream for more bytes than the
+    tensor has, and the decoder refuses rather than reading off the end. Narrowing it
+    stays in bounds, so nothing complains and the weight is simply wrong -- which is
+    why the stride has to come from the sidecar and not from a rule.
+    """
+    name = "fixture.attn.in_proj_a.weight"
+    info = MANIFEST["tensors"][name]
+    cont = CONTAINERS[info["container"]]
+    shape = tuple(info["shape"])
+    original = _source(name)
+    good = dequant(_payload(name), cont, shape, out_dtype=torch.float32)
+
+    def at(q):
+        return VaqContainer(cont.name,
+                            VaqSpec(cont.spec.S, cont.spec.N,
+                                    list(cont.spec.regions), q=q),
+                            cont.curves, cont.thresholds)
+
+    with pytest.raises(VaqError):
+        dequant(_payload(name), at(cont.spec.Q + 1), shape, out_dtype=torch.float32)
+
+    narrow = dequant(_payload(name), at(cont.spec.Q - 1), shape,
+                     out_dtype=torch.float32)
+    assert not torch.equal(good, narrow)
+    assert _snr(original, narrow) < _snr(original, good) - 3.0
 
 
 @pytest.mark.parametrize("chunk", [1, 3, 4096, 1 << 20])
@@ -577,3 +648,110 @@ def test_vaq_config_rejects_a_broken_sidecar():
     raw["format"] = "vaq-v9"
     with pytest.raises(ValueError, match="vaq-v9"):
         VaqConfig.from_config(raw)
+
+# ---------------------------------------------------------------------------
+# resident (packed-in-memory) representation
+# ---------------------------------------------------------------------------
+
+from vllm.model_executor.layers.vaq_resident import VaqResident  # noqa: E402
+
+
+def _resident(name: str) -> VaqResident:
+    rec = MANIFEST["tensors"][name]
+    return VaqResident(name, _payload(name), CONTAINERS[rec["container"]],
+                       tuple(rec["shape"]))
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+@pytest.mark.parametrize("split", [1, 2, 3, 7, 17, None])
+def test_resident_row_window_is_bit_identical_to_dequant(name, split):
+    """The guarantee the later CUDA kernel will be scored against.
+
+    ``VaqResident`` re-derives every bit position independently of ``dequant``,
+    which walks the streams once and carries the position forward. Row 0 is the
+    only row whose code offset is trivially zero, so a wrong sub-chunks-per-row
+    or a wrong index/scale bit stride is invisible unless a window starts partway
+    through the tensor. That makes this the test that matters, and it is the same
+    class of bug the fused-shape and nspr defects were.
+    """
+    m = MANIFEST["tensors"][name]["shape"][0]
+    ref = dequant(_payload(name), CONTAINERS[MANIFEST["tensors"][name]["container"]],
+                  tuple(MANIFEST["tensors"][name]["shape"]), out_dtype=torch.float16)
+    res = _resident(name)
+
+    if split is None:
+        got = res.decode(torch.float16)
+        assert torch.equal(got.view(ref.shape), ref), "whole-tensor decode differs"
+        return
+
+    outs, r0 = [], 0
+    while r0 < m:
+        r1 = min(m, r0 + split)
+        outs.append(res.decode_rows(r0, r1, torch.float16))
+        r0 = r1
+    got = torch.cat(outs, dim=0)
+    assert got.shape == ref.shape, f"{got.shape} vs {ref.shape}"
+    assert torch.equal(got, ref), (
+        f"row-window decode differs at split={split}: "
+        f"{int((got != ref).sum())} of {ref.numel()} elements")
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+def test_resident_offsets_are_sealed_by_the_code_stream_length(name):
+    """A disagreeing index stream must fail loudly, not decode to wrong numbers.
+
+    The code stream is variable-width, so the only way to notice that the derived
+    row offsets no longer describe it is that the total they predict fails to land
+    within the stream's final padding byte. Without that check a single corrupted
+    index byte shifts every later row and yields plausible-looking garbage.
+    """
+    rec = MANIFEST["tensors"][name]
+    cont = CONTAINERS[rec["container"]]
+    p = _payload(name)
+    spec = cont.spec
+    bad = p.index.clone()
+    # Every 2-bit index is a legal curve for these specs, so this changes a
+    # sub-chunk's width rather than naming a curve outside the spec.
+    bad[0] = bad[0] ^ (1 << (spec.idx - 1))
+    with pytest.raises(VaqError, match="code stream"):
+        VaqResident(name, VaqPayload(p.codes, bad, p.scale, p.meta), cont,
+                    tuple(rec["shape"]))
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+def test_resident_actually_beats_dense_in_memory(name):
+    """The reason this module exists.
+
+    ``dequant`` reaches the same bits but leaves a full-width tensor resident.
+    If a change ever makes the packed form plus its offset table larger than the
+    fp16 weight, this representation has stopped earning its keep and the whole
+    premise is gone.
+    """
+    res = _resident(name)
+    assert res.resident_bytes() < res.dense_bytes(torch.float16), (
+        f"{res.name}: packed {res.resident_bytes()} B is not smaller than "
+        f"dense {res.dense_bytes(torch.float16)} B")
+    assert res.compression(torch.float16) > 2.0, repr(res)
+    # The offset table is derived data; it must not be the thing that eats the
+    # saving, since it is the only overhead this representation adds.
+    table = int(res.row_bits.numel()) * res.row_bits.element_size()
+    assert table < 0.10 * res.resident_bytes(), f"offset table is {table} B"
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+def test_resident_row_offsets_are_monotonic_and_terminate_at_the_total(name):
+    res = _resident(name)
+    off = res.row_bits
+    assert int(off[0]) == 0
+    assert int(off[-1]) == res._total_code_bits
+    assert bool((off[1:] > off[:-1]).all()), "a row consumed no code bits"
+    assert int(off[-1]) <= int(res.codes.numel()) << 3
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+def test_resident_rejects_a_row_window_outside_the_tensor(name):
+    res = _resident(name)
+    m = res.m
+    for r0, r1 in [(-1, 4), (0, m + 1), (m, m - 1)]:
+        with pytest.raises(VaqError):
+            res.decode_rows(r0, r1)
