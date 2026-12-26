@@ -156,12 +156,13 @@ class VaqConfig(QuantizationConfig):
             )
 
     def describe_rates(self) -> dict[str, str]:
-        """Human-readable rate identity per container, for logs and tests."""
-        out: dict[str, str] = {}
-        for name, spec in self.spec_by_container.items():
-            container = self.containers[name]
-            out[name] = spec.rate_identity() if container.fracs else spec.__str__()
-        return out
+        """Human-readable spec per container, for logs and tests.
+
+        The b/p identity itself is a constant formula on :class:`VaqSpec` and is
+        identical for every container, so repeating it per container says
+        nothing; the spec string carries the parts that differ.
+        """
+        return {name: str(spec) for name, spec in self.spec_by_container.items()}
 
     def assert_kv_cache_unsupported(self, kv_cache_dtype: str) -> None:
         if is_quantized_kv_cache(kv_cache_dtype):

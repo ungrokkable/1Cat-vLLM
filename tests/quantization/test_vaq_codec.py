@@ -684,6 +684,22 @@ def test_vaq_config_gates_capability_and_dtype():
     assert set(VaqConfig.get_supported_act_dtypes()) >= {torch.float16, torch.bfloat16}
 
 
+def test_vaq_config_describes_each_container():
+    """`describe_rates` is reached by logging, so it must not touch absent fields.
+
+    It used to read `container.fracs`, which VaqContainer does not carry, and to
+    call `rate_identity`, which is a property returning a constant formula. Both
+    raised, and nothing exercised it -- the method is only used for log lines.
+    """
+    config = VaqConfig.from_config(_read_json(SIDECAR))
+    described = config.describe_rates()
+    assert set(described) == set(config.containers)
+    assert described, "fixture sidecar has no containers"
+    for name, text in described.items():
+        assert isinstance(text, str) and text
+        assert str(config.spec_by_container[name]) == text
+
+
 def test_vaq_config_never_overrides_an_explicit_choice():
     assert (
         VaqConfig.override_quantization_method({"quant_method": "fp8"}, "fp8") is None
