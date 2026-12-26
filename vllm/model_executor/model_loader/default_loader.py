@@ -463,8 +463,8 @@ class DefaultModelLoader(BaseModelLoader):
         # first would impose a second rounding the encoder never accounted for.
         # No-op unless hf_folder has a vaq.json sidecar.
         weights_iterator = wrap_vaq_weights_iterator(
-            weights_iterator, hf_folder,
-            out_dtype=vaq_dtype or torch.float16)
+            weights_iterator, hf_folder, out_dtype=vaq_dtype or torch.float16
+        )
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 

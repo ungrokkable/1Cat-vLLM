@@ -38,6 +38,7 @@ same order, so a row-range decode and a whole-tensor decode produce identical
 bits. That is the property the tests assert, and it is what lets the fused
 kernel added later be checked against this as its reference.
 """
+
 from __future__ import annotations
 
 import math
@@ -72,14 +73,15 @@ def _row_offsets(index: torch.Tensor, spec: Any, m: int, k: int):
     to derive a 5 MB table.
     """
     spr = k // spec.N
-    widths = torch.tensor(list(spec.width_of_curve), dtype=torch.long,
-                          device=index.device)
+    widths = torch.tensor(
+        list(spec.width_of_curve), dtype=torch.long, device=index.device
+    )
     off = torch.zeros(m + 1, dtype=torch.long, device=index.device)
     for r0 in range(0, m, OFFSET_CHUNK_ROWS):
         r1 = min(m, r0 + OFFSET_CHUNK_ROWS)
         nc = (r1 - r0) * spr
         curve = unpack_fixed(index, spec.idx, nc, bit_offset=r0 * spr * spec.idx)
-        off[r0 + 1:r1 + 1] = widths[curve].view(r1 - r0, spr).sum(dim=1) * spec.N
+        off[r0 + 1 : r1 + 1] = widths[curve].view(r1 - r0, spr).sum(dim=1) * spec.N
         del curve
     off.cumsum_(dim=0)
     return off, int(off[m].item())
@@ -88,20 +90,42 @@ def _row_offsets(index: torch.Tensor, spec: Any, m: int, k: int):
 class VaqResident:
     """One packed weight, resident in its compressed form."""
 
-    __slots__ = ("codes", "index", "scale", "meta", "spec", "shape", "m", "k",
-                 "levels", "level_offsets", "widths", "row_bits", "base",
-                 "family", "name", "_total_code_bits")
+    __slots__ = (
+        "codes",
+        "index",
+        "scale",
+        "meta",
+        "spec",
+        "shape",
+        "m",
+        "k",
+        "levels",
+        "level_offsets",
+        "widths",
+        "row_bits",
+        "base",
+        "family",
+        "name",
+        "_total_code_bits",
+    )
 
-    def __init__(self, name: str, payload: VaqPayload, container: VaqContainer,
-                 shape: tuple[int, ...]) -> None:
+    def __init__(
+        self,
+        name: str,
+        payload: VaqPayload,
+        container: VaqContainer,
+        shape: tuple[int, ...],
+    ) -> None:
         shape = tuple(int(d) for d in shape)
         if len(shape) < 2:
             raise VaqError(f"{shape}: VAQ stores matrices or fused stacks of them")
         spec = container.spec
         m, k = int(math.prod(shape[:-1])), shape[-1]
         if k % spec.S:
-            raise VaqError(f"{'x'.join(map(str, shape))}: trailing dim is not a "
-                           f"multiple of S={spec.S}")
+            raise VaqError(
+                f"{'x'.join(map(str, shape))}: trailing dim is not a "
+                f"multiple of S={spec.S}"
+            )
 
         dev = payload.codes.device
         self.name = name
@@ -124,22 +148,32 @@ class VaqResident:
             raise VaqError(
                 f"{name}: row offsets end {slack} bits from the end of the "
                 f"{int(self.codes.numel()) << 3}-bit code stream; the index and "
-                f"code streams disagree")
+                f"code streams disagree"
+            )
 
     # -- size ------------------------------------------------------------------
 
     def stream_bytes(self) -> int:
-        return int(self.codes.numel() + self.index.numel() + self.scale.numel()
-                   + self.meta.numel())
+        return int(
+            self.codes.numel()
+            + self.index.numel()
+            + self.scale.numel()
+            + self.meta.numel()
+        )
 
     def resident_bytes(self) -> int:
         """Everything this weight keeps on device, including the offset table."""
-        return (self.stream_bytes()
-                + int(self.row_bits.numel()) * self.row_bits.element_size())
+        return (
+            self.stream_bytes()
+            + int(self.row_bits.numel()) * self.row_bits.element_size()
+        )
 
     def dense_bytes(self, dtype: torch.dtype = torch.float16) -> int:
-        return int(self.m) * self.k * (2 if dtype in (torch.float16, torch.bfloat16)
-                                       else 4)
+        return (
+            int(self.m)
+            * self.k
+            * (2 if dtype in (torch.float16, torch.bfloat16) else 4)
+        )
 
     def bits_per_param(self) -> float:
         return 8.0 * self.resident_bytes() / (self.m * self.k)
@@ -148,14 +182,17 @@ class VaqResident:
         return self.dense_bytes(dtype) / self.resident_bytes()
 
     def __repr__(self) -> str:
-        return (f"VaqResident({self.name} {'x'.join(map(str, self.shape))} "
-                f"spec={self.spec} {self.bits_per_param():.4f} b/p "
-                f"{self.compression():.2f}x vs fp16)")
+        return (
+            f"VaqResident({self.name} {'x'.join(map(str, self.shape))} "
+            f"spec={self.spec} {self.bits_per_param():.4f} b/p "
+            f"{self.compression():.2f}x vs fp16)"
+        )
 
     # -- decode ----------------------------------------------------------------
 
-    def decode_rows(self, r0: int, r1: int,
-                    out_dtype: torch.dtype = torch.float16) -> torch.Tensor:
+    def decode_rows(
+        self, r0: int, r1: int, out_dtype: torch.dtype = torch.float16
+    ) -> torch.Tensor:
         """Dense ``[r1 - r0, k]`` for rows ``[r0, r1)``. Mirrors ``dequant``."""
         if not (0 <= r0 <= r1 <= self.m):
             raise VaqError(f"row range [{r0}, {r1}) outside [0, {self.m})")
@@ -172,8 +209,12 @@ class VaqResident:
             raise VaqError(f"{self.name}: index stream names a curve outside the spec")
 
         item_width = self.widths[curve].repeat_interleave(spec.N)
-        codes = unpack_bits(self.codes, item_width, (r1 - r0) * self.k,
-                            bit_offset=int(self.row_bits[r0]))
+        codes = unpack_bits(
+            self.codes,
+            item_width,
+            (r1 - r0) * self.k,
+            bit_offset=int(self.row_bits[r0]),
+        )
         mag_idx = codes & ((1 << (item_width - 1)) - 1)
         neg = (codes >> (item_width - 1)).bool()
         starts = self.level_offsets[curve].repeat_interleave(spec.N)

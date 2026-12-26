@@ -4,12 +4,13 @@
 
 WHAT VAQ IS
 -----------
-Variable Adaptive Quantization: a block-scaled quantizer whose *cost structure* varies with the
-data. A tensor is a scale block (``S`` items, one scale) of sub-chunks (``N`` items, one curve
-index) of items (one ``w_r``-bit code). Each sub-chunk is routed by its own peak amplitude to one
-of ``K`` regions, and a region names both how many curves it holds and how wide its codes are.
-Small weights land on a narrow curve and cost 3 bits; the rare loud one lands on a wide curve and
-costs 6. The average is what you pay, not the maximum.
+Variable Adaptive Quantization: a block-scaled quantizer whose *cost structure*
+varies with the data. A tensor is a scale block (``S`` items, one scale) of
+sub-chunks (``N`` items, one curve index) of items (one ``w_r``-bit code). Each
+sub-chunk is routed by its own peak amplitude to one of ``K`` regions, and a
+region names both how many curves it holds and how wide its codes are. Small
+weights land on a narrow curve and cost 3 bits; the rare loud one lands on a
+wide curve and costs 6. The average is what you pay, not the maximum.
 
 A container is written ``(S, N, K: [(w0:k0), (w1:k1), ...])``. This build ships two:
 
@@ -21,22 +22,25 @@ WHAT THE DECODER NEEDS
 Three bit streams plus two scalars per tensor, and one shared table per container:
 
     scale stream  Q bits   x one per scale block
-    index stream  idx bits x one per sub-chunk      (idx = ceil(log2 K), SAME for every region)
-    code stream   N*w_r bits x one per sub-chunk    (w_r comes from the curve the index names)
+    index stream  idx bits x one per sub-chunk
+        (idx = ceil(log2 K), SAME for every region)
+    code stream   N*w_r bits x one per sub-chunk
+        (w_r comes from the curve the index names)
     base (fp32) + family selector (1 byte) per tensor
 
-The decoder never sees a threshold. It reads the index, which names a curve, which names a width,
-which says how many bits the next ``N`` codes occupy. That is the whole trick: the routing
-decision is already paid for by the index field, so adaptivity costs nothing at decode time
-beyond one table lookup. ``Q`` is likewise not free -- it costs ``Q/S`` b/p -- but it is not
-tied to the region widths either. The default is ``max(max w_r, 5) - 1``; a container may
-override it, and ``from_dict`` honours whatever the sidecar says.
+The decoder never sees a threshold. It reads the index, which names a curve, which names
+a width, which says how many bits the next ``N`` codes occupy. That is the whole trick:
+the routing decision is already paid for by the index field, so adaptivity costs nothing
+at decode time beyond one table lookup. ``Q`` is likewise not free -- it costs ``Q/S``
+b/p -- but it is not tied to the region widths either. The default is ``max(max w_r, 5)
+- 1``; a container may override it, and ``from_dict`` honours whatever the sidecar says.
 
 FAIL CLOSED
 -----------
-Absent sidecar -> return None, the checkpoint is not VAQ and the caller proceeds as today.
-Present but wrong in any way -> raise. A half-applied container decodes every weight into noise
-without ever looking wrong, which is far worse than refusing to start.
+Absent sidecar -> return None, the checkpoint is not VAQ and the caller proceeds as
+today. Present but wrong in any way -> raise. A half-applied container decodes every
+weight into noise without ever looking wrong, which is far worse than refusing to
+start.
 """
 
 from __future__ import annotations
@@ -58,36 +62,41 @@ logger = init_logger(__name__)
 FORMAT_TAG = "vaq-v1"
 SIDECAR_NAME = "vaq.json"
 
-# The shared logarithmic scale-step family, in 1/step octaves per code. One byte per tensor picks
-# an entry, so the per-block cost is just the Q-bit code. Encoder and decoder must agree exactly;
-# changing this silently re-scales every checkpoint ever written.
+# The shared logarithmic scale-step family, in 1/step octaves per code. One byte per
+# tensor picks an entry, so the per-block cost is just the Q-bit code. Encoder and
+# decoder must agree exactly; changing this silently re-scales every checkpoint ever
+# written.
 SCALE_FAMILY: tuple[int, ...] = (20, 16, 13, 11, 9, 7, 6, 4)
 
-# Guards a degenerate (all-zero) scale block and the routing statistic of a sub-chunk the scale
-# code pushed entirely to zero. Both are far below any real weight.
+# Guards a degenerate (all-zero) scale block and the routing statistic of a sub-chunk
+# the scale code pushed entirely to zero. Both are far below any real weight.
 LOG_FLOOR = 1e-38
 STAT_FLOOR = 1e-12
 
-# Encoder-only normalisation. It folds into `base`, so the decoder never sees it; it is recorded
-# here so a re-encode of a shipped checkpoint reproduces its codes bit for bit.
+# Encoder-only normalisation. It folds into `base`, so the decoder never sees it; it is
+# recorded here so a re-encode of a shipped checkpoint reproduces its codes bit for bit.
 MAX_TOP = 0.9053295469086033
 
 # Streams as they appear in the checkpoint, appended to the weight's own name.
 STREAM_SUFFIXES = ("vaq_codes", "vaq_index", "vaq_scale", "vaq_meta")
-STREAM_ROLES = {"vaq_codes": "codes", "vaq_index": "index",
-                "vaq_scale": "scale", "vaq_meta": "meta"}
+STREAM_ROLES = {
+    "vaq_codes": "codes",
+    "vaq_index": "index",
+    "vaq_scale": "scale",
+    "vaq_meta": "meta",
+}
 
-# A code spans at most this many bytes; the unpacker gathers that many and shifts. Widths above
-# 8 are rejected outright rather than silently truncating.
+# A code spans at most this many bytes; the unpacker gathers that many and shifts.
+# Widths above 8 are rejected outright rather than silently truncating.
 MAX_CODE_WIDTH = 8
 
-# The decode table is float32, so a level below this is subnormal there and has lost too many
-# significant bits to reconstruct anything. torch exposes no constant for it.
+# The decode table is float32, so a level below this is subnormal there and has lost too
+# many significant bits to reconstruct anything. torch exposes no constant for it.
 _F32_MIN_NORMAL = 1.1754943508222875e-38
 
-# Items per decode chunk. The reference decoder's intermediates are one int64 per item, so this
-# is what bounds peak host memory at load time; see dequant. Overridable for testing the
-# single-pass form, which must produce bit-identical output.
+# Items per decode chunk. The reference decoder's intermediates are one int64 per item,
+# so this is what bounds peak host memory at load time; see dequant. Overridable for
+# testing the single-pass form, which must produce bit-identical output.
 DECODE_CHUNK_ITEMS = int(os.environ.get("VAQ_DECODE_CHUNK_ITEMS", 1 << 23))
 
 
@@ -102,9 +111,10 @@ class VaqError(ValueError):
     """A VAQ checkpoint is present and wrong. Never recoverable, so never a warning."""
 
 
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 # spec
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
+
 
 class VaqSpec:
     """``(S, N, K: [(w0:k0), (w1:k1), ...])``, regions in order of increasing amplitude.
@@ -116,18 +126,31 @@ class VaqSpec:
     applies to specs built from a bare spec string.
     """
 
-    __slots__ = ("S", "N", "regions", "K", "idx", "Q", "nsub_per_block",
-                 "region_of_curve", "width_of_curve", "curve_base")
+    __slots__ = (
+        "S",
+        "N",
+        "regions",
+        "K",
+        "idx",
+        "Q",
+        "nsub_per_block",
+        "region_of_curve",
+        "width_of_curve",
+        "curve_base",
+    )
 
-    def __init__(self, S: int, N: int, regions: list[tuple[int, int]],
-                 q: int | None = None) -> None:
+    def __init__(
+        self, S: int, N: int, regions: list[tuple[int, int]], q: int | None = None
+    ) -> None:
         regions = tuple((int(w), int(k)) for w, k in regions)
         if S <= 0 or N <= 0 or S % N:
             raise VaqError(f"VAQ spec needs S % N == 0, got S={S} N={N}")
         if not regions:
             raise VaqError("a VAQ spec needs at least one region")
         if any(w < 1 or k < 1 or w > MAX_CODE_WIDTH for w, k in regions):
-            raise VaqError(f"VAQ region widths must be in 1..{MAX_CODE_WIDTH}, got {regions}")
+            raise VaqError(
+                f"VAQ region widths must be in 1..{MAX_CODE_WIDTH}, got {regions}"
+            )
         if q is not None and int(q) < 2:
             raise VaqError(f"VAQ scale-code width must be >= 2, got {q}")
         widths = [w for w, _k in regions]
@@ -138,7 +161,8 @@ class VaqSpec:
         self.N = int(N)
         self.regions = regions
         self.K = sum(k for _w, k in regions)
-        # ceil, not int(): int(log2(3)) == 1, which would name a 3-curve region with one bit.
+        # ceil, not int(): int(log2(3)) == 1, which would name a 3-curve region with one
+        # bit.
         self.idx = int(math.ceil(math.log2(self.K) - 1e-9))
         self.Q = int(q) if q is not None else max(max(widths), 5) - 1
         self.nsub_per_block = self.S // self.N
@@ -164,16 +188,23 @@ class VaqSpec:
         return "b/p = idx/N + sum_r f_r*w_r + Q/S"
 
     def rate(self, fracs: list[float]) -> float:
-        """Bits per parameter for region occupancies `fracs` -- the identity, not an estimate."""
+        """Bits per parameter for region occupancies `fracs` -- the identity, not an
+        estimate."""
         if len(fracs) != len(self.regions):
-            raise VaqError(f"{self} has {len(self.regions)} regions, got {len(fracs)} fractions")
+            raise VaqError(
+                f"{self} has {len(self.regions)} regions, got {len(fracs)} fractions"
+            )
         payload = sum(f * w for f, (w, _k) in zip(fracs, self.regions))
         return self.idx / self.N + payload + self.Q / self.S
 
     def to_dict(self) -> dict[str, Any]:
-        return {"S": self.S, "N": self.N,
-                "regions": [[w, k] for w, k in self.regions],
-                "q": self.Q, "text": str(self)}
+        return {
+            "S": self.S,
+            "N": self.N,
+            "regions": [[w, k] for w, k in self.regions],
+            "q": self.Q,
+            "text": str(self),
+        }
 
     @staticmethod
     def from_dict(d: dict[str, Any]) -> VaqSpec:
@@ -182,9 +213,12 @@ class VaqSpec:
         # the rule's value would read the scale stream at the wrong stride and
         # corrupt every weight in the tensor.
         q = d.get("q")
-        return VaqSpec(int(d["S"]), int(d["N"]),
-                       [(int(w), int(k)) for w, k in d["regions"]],
-                       q=None if q is None else int(q))
+        return VaqSpec(
+            int(d["S"]),
+            int(d["N"]),
+            [(int(w), int(k)) for w, k in d["regions"]],
+            q=None if q is None else int(q),
+        )
 
     @staticmethod
     def parse(text: str, q: int | None = None) -> VaqSpec:
@@ -232,17 +266,24 @@ def _cumsum(values: list[int]) -> list[int]:
     return out
 
 
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 # container
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
+
 
 class VaqContainer:
-    """Spec + curve tables + region thresholds: everything every tensor under it shares."""
+    """Spec + curve tables + region thresholds: everything a tensor under it shares."""
 
     __slots__ = ("name", "spec", "curves", "thresholds", "note")
 
-    def __init__(self, name: str, spec: VaqSpec, curves: list[list[float]],
-                 thresholds: list[float], note: str = "") -> None:
+    def __init__(
+        self,
+        name: str,
+        spec: VaqSpec,
+        curves: list[list[float]],
+        thresholds: list[float],
+        note: str = "",
+    ) -> None:
         self.name = name
         self.spec = spec
         if len(curves) != spec.K:
@@ -252,40 +293,57 @@ class VaqContainer:
             mags = tuple(float(v) for v in raw)
             want = 1 << (spec.width_of_curve[ci] - 1)
             if len(mags) != want:
-                raise VaqError(f"{name}: curve {ci} has {len(mags)} levels, width "
-                               f"{spec.width_of_curve[ci]} needs {want}")
+                raise VaqError(
+                    f"{name}: curve {ci} has {len(mags)} levels, width "
+                    f"{spec.width_of_curve[ci]} needs {want}"
+                )
             if any(not math.isfinite(v) for v in mags) or mags[0] < 0.0:
-                raise VaqError(f"{name}: curve {ci} levels must be finite and non-negative")
+                raise VaqError(
+                    f"{name}: curve {ci} levels must be finite and non-negative"
+                )
             if any(b <= a for a, b in zip(mags, mags[1:])):
                 raise VaqError(f"{name}: curve {ci} levels must strictly increase")
             self.curves.append(mags)
         if len(thresholds) != len(spec.regions) - 1:
-            raise VaqError(f"{name}: need {len(spec.regions) - 1} thresholds, "
-                           f"got {len(thresholds)}")
+            raise VaqError(
+                f"{name}: need {len(spec.regions) - 1} thresholds, "
+                f"got {len(thresholds)}"
+            )
         self.thresholds = [float(t) for t in thresholds]
         self.note = note
 
-    # -- serialisation ------------------------------------------------------------------------
+    # -- serialisation -----------------------------------------------------------------
 
     def to_dict(self) -> dict[str, Any]:
-        # "fp32" names the width the *decoder* uses, not the width the JSON is written in: the
-        # numbers below are full-precision float64 and are rounded once, on building the table.
-        return {"spec": self.spec.to_dict(), "thresholds": self.thresholds,
-                "curves": [list(c) for c in self.curves],
-                "level_dtype": "fp32", "note": self.note}
+        # "fp32" names the width the *decoder* uses, not the width the JSON is written
+        # in: the numbers below are full-precision float64 and are rounded once, on
+        # building the table.
+        return {
+            "spec": self.spec.to_dict(),
+            "thresholds": self.thresholds,
+            "curves": [list(c) for c in self.curves],
+            "level_dtype": "fp32",
+            "note": self.note,
+        }
 
     @staticmethod
     def from_dict(name: str, d: dict[str, Any]) -> VaqContainer:
-        c = VaqContainer(name, VaqSpec.from_dict(d["spec"]), d["curves"],
-                         d["thresholds"], d.get("note", ""))
+        c = VaqContainer(
+            name,
+            VaqSpec.from_dict(d["spec"]),
+            d["curves"],
+            d["thresholds"],
+            d.get("note", ""),
+        )
         _check_level_precision(name, c)
         return c
 
-    # -- device state -------------------------------------------------------------------------
+    # -- device state ------------------------------------------------------------------
 
-    def level_table(self, device: torch.device,
-                    dtype: torch.dtype = torch.float32) -> torch.Tensor:
-        """One flat table: curve c's levels start at ``sum(len(curve) for curve < c)``."""
+    def level_table(
+        self, device: torch.device, dtype: torch.dtype = torch.float32
+    ) -> torch.Tensor:
+        """Flat table: curve c's levels start at ``sum(len(curve) for curve < c)``."""
         flat: list[float] = []
         for c in self.curves:
             flat.extend(c)
@@ -297,7 +355,9 @@ class VaqContainer:
         return torch.tensor(starts, dtype=torch.long, device=device)
 
     def width_table(self, device: torch.device) -> torch.Tensor:
-        return torch.tensor(list(self.spec.width_of_curve), dtype=torch.long, device=device)
+        return torch.tensor(
+            list(self.spec.width_of_curve), dtype=torch.long, device=device
+        )
 
 
 def _check_level_precision(name: str, c: VaqContainer) -> None:
@@ -320,21 +380,28 @@ def _check_level_precision(name: str, c: VaqContainer) -> None:
         for li, v in enumerate(mags):
             f = torch.tensor(v, dtype=torch.float32).item()
             if f == 0.0 and v != 0.0:
-                raise VaqError(f"{name}: curve {ci} level {li} = {v!r} underflows float32")
+                raise VaqError(
+                    f"{name}: curve {ci} level {li} = {v!r} underflows float32"
+                )
             if 0.0 < abs(f) < _F32_MIN_NORMAL:
-                raise VaqError(f"{name}: curve {ci} level {li} = {v!r} is subnormal in "
-                               f"float32 ({f!r}); the decode table cannot hold it")
+                raise VaqError(
+                    f"{name}: curve {ci} level {li} = {v!r} is subnormal in "
+                    f"float32 ({f!r}); the decode table cannot hold it"
+                )
             if not math.isfinite(f):
-                raise VaqError(f"{name}: curve {ci} level {li} = {v!r} overflows float32")
+                raise VaqError(
+                    f"{name}: curve {ci} level {li} = {v!r} overflows float32"
+                )
 
 
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 # sidecar
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
+
 
 def json_sha(obj: dict[str, Any]) -> str:
-    """sha256 over the canonical payload with ``sha256`` removed, so the digest can live in the
-    file it signs. Same convention as ``nvfp4-codebook.json``."""
+    """sha256 over the canonical payload with ``sha256`` removed, so the digest
+    can live in the file it signs. Same convention as ``nvfp4-codebook.json``."""
     payload = {k: v for k, v in obj.items() if k != "sha256"}
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256((blob + "\n").encode("utf-8")).hexdigest()
@@ -352,9 +419,11 @@ def load_sidecar(path: str | Path) -> tuple[dict[str, Any], dict[str, VaqContain
     return validate_sidecar(raw, path.name)
 
 
-def validate_sidecar(raw: dict[str, Any], origin: str = "vaq.json"
-                     ) -> tuple[dict[str, Any], dict[str, VaqContainer]]:
-    """The checks ``load_sidecar`` applies, exposed so a test can feed a dict directly."""
+def validate_sidecar(
+    raw: dict[str, Any], origin: str = "vaq.json"
+) -> tuple[dict[str, Any], dict[str, VaqContainer]]:
+    """The checks ``load_sidecar`` applies, exposed so a test can feed a dict."""
+
     def fail(reason: str) -> None:
         raise VaqError(f"{origin}: refusing to load VAQ manifest, {reason}")
 
@@ -365,7 +434,10 @@ def validate_sidecar(raw: dict[str, Any], origin: str = "vaq.json"
     if raw.get("sha256") != json_sha(raw):
         fail("sha256 does not match the payload it is recorded in")
     if tuple(raw.get("scale_family", ())) != SCALE_FAMILY:
-        fail(f"scale family {raw.get('scale_family')!r} is not this build's {list(SCALE_FAMILY)}")
+        fail(
+            f"scale family {raw.get('scale_family')!r} "
+            f"is not this build's {list(SCALE_FAMILY)}"
+        )
 
     containers: dict[str, VaqContainer] = {}
     body = raw.get("containers")
@@ -399,15 +471,19 @@ def validate_sidecar(raw: dict[str, Any], origin: str = "vaq.json"
             fail(f"tensor {tname!r} has a non-positive dimension, got {shape!r}")
         spec = containers[str(cname)].spec
         if int(shape[-1]) % spec.S:
-            fail(f"tensor {tname!r} has trailing dim {shape[-1]}, not a multiple of S={spec.S}")
+            fail(
+                f"tensor {tname!r} has trailing dim {shape[-1]}, "
+                f"not a multiple of S={spec.S}"
+            )
     return raw, containers
 
 
 def resolve_model_dir(model: str | Path) -> Path | None:
     """Best-effort local directory for a model name or path.
 
-    Returns None rather than raising: a checkpoint with no sidecar must keep loading exactly as it
-    does today, and failing to find a file is not the same as finding a bad one.
+    Returns None rather than raising: a checkpoint with no sidecar must keep loading
+    exactly as it does today, and failing to find a file is not the same as finding a
+    bad one.
     """
     candidate = Path(model)
     if candidate.is_dir():
@@ -422,9 +498,11 @@ def resolve_model_dir(model: str | Path) -> Path | None:
     return path if path.is_dir() else None
 
 
-def load_vaq_manifest(model_dir: str | Path | None
-                      ) -> tuple[dict[str, Any], dict[str, VaqContainer]] | None:
-    """Returns None when the model ships no VAQ manifest; raises when it ships a broken one."""
+def load_vaq_manifest(
+    model_dir: str | Path | None,
+) -> tuple[dict[str, Any], dict[str, VaqContainer]] | None:
+    """Returns None when the model ships no VAQ manifest; raises when it ships a broken
+    one."""
     if model_dir is None:
         return None
     path = Path(model_dir) / SIDECAR_NAME
@@ -433,22 +511,28 @@ def load_vaq_manifest(model_dir: str | Path | None
     return load_sidecar(path)
 
 
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 # bit unpacking
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 
-def unpack_bits(buf: torch.Tensor, widths: torch.Tensor,
-                count: int | None = None, bit_offset: int = 0) -> torch.Tensor:
+
+def unpack_bits(
+    buf: torch.Tensor,
+    widths: torch.Tensor,
+    count: int | None = None,
+    bit_offset: int = 0,
+) -> torch.Tensor:
     """LSB-first unpack of ``widths[i]``-bit values, in order, from a byte buffer.
 
-    Every value spans at most two bytes because widths are capped at 8, so gathering ``byte`` and
-    ``byte + 1`` and shifting is exact. The encoder in the converter packs the same way; the two
-    are pinned together by ``tests/quantization/test_vaq_codec.py``.
+    Every value spans at most two bytes because widths are capped at 8, so gathering
+    ``byte`` and ``byte + 1`` and shifting is exact. The encoder in the converter packs
+    the same way; the two are pinned together by
+    ``tests/quantization/test_vaq_codec.py``.
 
-    ``bit_offset`` is where the first value starts within ``buf``. It exists so a caller can
-    decode a row-chunk out of the middle of a stream: the code stream's bit position depends on
-    the widths of everything before it, which are only known after reading the index stream, so
-    chunking is impossible without carrying that position.
+    ``bit_offset`` is where the first value starts within ``buf``. It exists so a caller
+    can decode a row-chunk out of the middle of a stream: the code stream's bit position
+    depends on the widths of everything before it, which are only known after reading
+    the index stream, so chunking is impossible without carrying that position.
     """
     if buf.dtype != torch.uint8:
         raise VaqError(f"bit streams are uint8, got {buf.dtype}")
@@ -468,39 +552,51 @@ def unpack_bits(buf: torch.Tensor, widths: torch.Tensor,
     total = int(widths.sum()) + bit_offset
     need = (total + 7) // 8
     if buf.numel() < need:
-        raise VaqError(f"stream is {buf.numel()} bytes, {need} needed for {count} values "
-                       f"at bit {bit_offset}")
+        raise VaqError(
+            f"stream is {buf.numel()} bytes, {need} needed for {count} values "
+            f"at bit {bit_offset}"
+        )
 
     padded = torch.cat([buf[:need], buf.new_zeros(1)])
-    bitpos = torch.cumsum(widths, 0, dtype=torch.long) - widths      # exclusive prefix sum
+    bitpos = torch.cumsum(widths, 0, dtype=torch.long) - widths  # exclusive prefix sum
     bitpos = bitpos + bit_offset
     byte = bitpos >> 3
     shift = (bitpos & 7).to(torch.int32)
     word = padded[byte].to(torch.int32) | (padded[byte + 1].to(torch.int32) << 8)
-    mask = ((torch.ones_like(bitpos) << widths.to(torch.int64)) - 1)
-    return ((word.to(torch.int64) >> shift.to(torch.int64)) & mask)
+    mask = (torch.ones_like(bitpos) << widths.to(torch.int64)) - 1
+    return (word.to(torch.int64) >> shift.to(torch.int64)) & mask
 
 
-def unpack_fixed(buf: torch.Tensor, width: int, count: int,
-                 bit_offset: int = 0) -> torch.Tensor:
+def unpack_fixed(
+    buf: torch.Tensor, width: int, count: int, bit_offset: int = 0
+) -> torch.Tensor:
     """The common case: every value the same width (the scale and index streams)."""
     widths = torch.full((count,), int(width), dtype=torch.long, device=buf.device)
     return unpack_bits(buf, widths, count, bit_offset=bit_offset)
 
 
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 # decode
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
+
 
 class VaqPayload:
-    """The four byte streams of one packed tensor, still on whatever device they were read on."""
+    """The four byte streams of one packed tensor, still on whatever device they were
+    read on."""
 
     __slots__ = ("codes", "index", "scale", "meta")
 
-    def __init__(self, codes: torch.Tensor, index: torch.Tensor,
-                 scale: torch.Tensor, meta: torch.Tensor) -> None:
+    def __init__(
+        self,
+        codes: torch.Tensor,
+        index: torch.Tensor,
+        scale: torch.Tensor,
+        meta: torch.Tensor,
+    ) -> None:
         if meta.numel() != 5:
-            raise VaqError(f"vaq_meta is 5 bytes (family byte + fp32 base), got {meta.numel()}")
+            raise VaqError(
+                f"vaq_meta is 5 bytes (family byte + fp32 base), got {meta.numel()}"
+            )
         self.codes = codes.contiguous().to(torch.uint8)
         self.index = index.contiguous().to(torch.uint8)
         self.scale = scale.contiguous().to(torch.uint8)
@@ -517,28 +613,44 @@ class VaqPayload:
 
     @classmethod
     def from_checkpoint(cls, name: str, weights: dict[str, torch.Tensor]) -> VaqPayload:
-        missing = [f"{name}.{s}" for s in STREAM_SUFFIXES if f"{name}.{s}" not in weights]
+        missing = [
+            f"{name}.{s}" for s in STREAM_SUFFIXES if f"{name}.{s}" not in weights
+        ]
         if missing:
             raise VaqError(f"{name}: missing VAQ streams {missing}")
-        return cls(weights[f"{name}.vaq_codes"], weights[f"{name}.vaq_index"],
-                   weights[f"{name}.vaq_scale"], weights[f"{name}.vaq_meta"])
+        return cls(
+            weights[f"{name}.vaq_codes"],
+            weights[f"{name}.vaq_index"],
+            weights[f"{name}.vaq_scale"],
+            weights[f"{name}.vaq_meta"],
+        )
 
 
-def decode_scale(base: float, family: int, codes: torch.Tensor, q: int,
-                 dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """``2**base * 2**(code / step)`` in the form the encoder fit: one exp2 over the midpoint."""
+def decode_scale(
+    base: float,
+    family: int,
+    codes: torch.Tensor,
+    q: int,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """``2**base * 2**(code / step)`` in the form the encoder fit: one exp2 over the
+    midpoint."""
     if not 0 <= family < len(SCALE_FAMILY):
-        raise VaqError(f"scale family selector {family} is outside 0..{len(SCALE_FAMILY) - 1}")
+        raise VaqError(
+            f"scale family selector {family} is outside 0..{len(SCALE_FAMILY) - 1}"
+        )
     half = (1 << q) // 2
     step = float(SCALE_FAMILY[family])
-    ex = torch.as_tensor(base, dtype=torch.float32, device=codes.device) \
+    ex = (
+        torch.as_tensor(base, dtype=torch.float32, device=codes.device)
         + (codes.to(torch.float32) - half) / step
+    )
     return torch.clamp(torch.exp2(ex), min=LOG_FLOOR).to(dtype)
 
 
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 # device decode
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 
 # Resolved on first use so importing this module never touches the CUDA extension,
 # and set back to None if the kernel ever disagrees with the reference decoder.
@@ -559,8 +671,12 @@ def _resolve_cuda_decode_op() -> Any:
     return _CUDA_DECODE_OP
 
 
-def _cuda_decode(payload: VaqPayload, container: VaqContainer,
-                 shape: tuple[int, int], out_dtype: torch.dtype) -> torch.Tensor | None:
+def _cuda_decode(
+    payload: VaqPayload,
+    container: VaqContainer,
+    shape: tuple[int, int],
+    out_dtype: torch.dtype,
+) -> torch.Tensor | None:
     """Decode on device with the fused kernel, or None to use the reference path.
 
     The first tensor of a process is decoded twice -- once by the kernel and once
@@ -578,12 +694,20 @@ def _cuda_decode(payload: VaqPayload, container: VaqContainer,
     spec = container.spec
     device = payload.codes.device
     out = op(
-        payload.codes, payload.index, payload.scale,
+        payload.codes,
+        payload.index,
+        payload.scale,
         container.level_table(device, torch.float32),
         container.level_offsets(device).to(torch.int32),
         container.width_table(device).to(torch.int32),
-        float(payload.base), int(payload.family), int(spec.S), int(spec.N),
-        int(spec.idx), int(spec.Q), int(shape[0]), int(shape[1]),
+        float(payload.base),
+        int(payload.family),
+        int(spec.S),
+        int(spec.N),
+        int(spec.idx),
+        int(spec.Q),
+        int(shape[0]),
+        int(shape[1]),
     )
     if not _CUDA_DECODE_CHECKED:
         _CUDA_DECODE_CHECKED = True
@@ -593,17 +717,22 @@ def _cuda_decode(payload: VaqPayload, container: VaqContainer,
                 "VAQ: the sm70 decode kernel disagrees with the reference decoder "
                 "on %d/%d entries of the first tensor; using the reference decoder "
                 "for the rest of this process",
-                int((out != ref).sum()), out.numel())
+                int((out != ref).sum()),
+                out.numel(),
+            )
             _CUDA_DECODE_OP = None
             return ref
         logger.info("VAQ: sm70 decode kernel matches the reference decoder")
     return out
 
 
-def dequant(payload: VaqPayload, container: VaqContainer,
-            shape: tuple[int, ...],
-            out_dtype: torch.dtype = torch.float16,
-            chunk_items: int | None = None) -> torch.Tensor:
+def dequant(
+    payload: VaqPayload,
+    container: VaqContainer,
+    shape: tuple[int, ...],
+    out_dtype: torch.dtype = torch.float16,
+    chunk_items: int | None = None,
+) -> torch.Tensor:
     """Rebuild one weight. Needs the spec, the curves and the three streams -- nothing
     else. No thresholds, no statistics, no arithmetic beyond one multiply.
 
@@ -626,19 +755,21 @@ def dequant(payload: VaqPayload, container: VaqContainer,
     m = int(math.prod(shape[:-1]))
     k = shape[-1]
     if k % spec.S:
-        raise VaqError(f"{'x'.join(map(str, shape))}: trailing dim is not a "
-                       f"multiple of S={spec.S}")
+        raise VaqError(
+            f"{'x'.join(map(str, shape))}: trailing dim is not a multiple of S={spec.S}"
+        )
     if payload.codes.is_cuda:
         fast = _cuda_decode(payload, container, (m, k), out_dtype)
         if fast is not None:
             return fast.view(shape)
 
     dev = payload.codes.device
-    bpr = k // spec.S                                  # scale blocks per row
-    spr = k // spec.N                                  # sub-chunks per row
+    bpr = k // spec.S  # scale blocks per row
+    spr = k // spec.N  # sub-chunks per row
     nblock = m * bpr
-    rows = _decode_chunk_rows(m, k,
-                              DECODE_CHUNK_ITEMS if chunk_items is None else chunk_items)
+    rows = _decode_chunk_rows(
+        m, k, DECODE_CHUNK_ITEMS if chunk_items is None else chunk_items
+    )
 
     scode = unpack_fixed(payload.scale, spec.Q, nblock)
     scale = decode_scale(payload.base, payload.family, scode, spec.Q)
@@ -648,8 +779,8 @@ def dequant(payload: VaqPayload, container: VaqContainer,
     table = container.level_table(dev)
 
     out = torch.empty((m, k), dtype=torch.float32, device=dev)
-    ibit = 0                                           # position in the index stream
-    cbit = 0                                           # position in the code stream
+    ibit = 0  # position in the index stream
+    cbit = 0  # position in the code stream
     for r0 in range(0, m, rows):
         r1 = min(m, r0 + rows)
         nc = (r1 - r0) * spr
@@ -659,7 +790,8 @@ def dequant(payload: VaqPayload, container: VaqContainer,
         if nc and int(curve.max()) >= spec.K:
             raise VaqError("index stream names a curve outside the spec")
 
-        # code = [sign | magnitude index], sign is the MSB, so the low w-1 bits are the level.
+        # code = [sign | magnitude index], sign is the MSB, so the low w-1 bits are the
+        # level.
         item_width = widths_of[curve].repeat_interleave(spec.N)
         codes = unpack_bits(payload.codes, item_width, (r1 - r0) * k, bit_offset=cbit)
         cbit += int(item_width.sum())
@@ -670,16 +802,20 @@ def dequant(payload: VaqPayload, container: VaqContainer,
         levels = table[starts + mag_idx]
         levels = torch.where(neg, -levels, levels)
 
-        out[r0:r1] = (levels.view(-1, spec.S)
-                      * scale[r0 * bpr:r1 * bpr].unsqueeze(1)).view(r1 - r0, k)
+        out[r0:r1] = (
+            levels.view(-1, spec.S) * scale[r0 * bpr : r1 * bpr].unsqueeze(1)
+        ).view(r1 - r0, k)
 
     return out.view(shape).to(out_dtype)
 
 
-def dequant_many(payloads: dict[str, VaqPayload], manifest: dict[str, Any],
-                 containers: dict[str, VaqContainer],
-                 out_dtype: torch.dtype = torch.float16,
-                 device: torch.device | None = None) -> dict[str, torch.Tensor]:
+def dequant_many(
+    payloads: dict[str, VaqPayload],
+    manifest: dict[str, Any],
+    containers: dict[str, VaqContainer],
+    out_dtype: torch.dtype = torch.float16,
+    device: torch.device | None = None,
+) -> dict[str, torch.Tensor]:
     """Decode every tensor a manifest describes. Tables are built once per container."""
     out: dict[str, torch.Tensor] = {}
     for name, info in manifest["tensors"].items():
@@ -687,34 +823,44 @@ def dequant_many(payloads: dict[str, VaqPayload], manifest: dict[str, Any],
             continue
         payload = payloads[name]
         if device is not None:
-            payload = VaqPayload(payload.codes.to(device), payload.index.to(device),
-                                 payload.scale.to(device), payload.meta.to(device))
-        out[name] = dequant(payload, containers[info["container"]],
-                            tuple(info["shape"]), out_dtype)
+            payload = VaqPayload(
+                payload.codes.to(device),
+                payload.index.to(device),
+                payload.scale.to(device),
+                payload.meta.to(device),
+            )
+        out[name] = dequant(
+            payload, containers[info["container"]], tuple(info["shape"]), out_dtype
+        )
     return out
 
 
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
 # weight-iterator hook
-# --------------------------------------------------------------------------------------------
+# --------------------------------------------------------------------------------------
+
 
 def _stream_role(suffix: str) -> str | None:
     return STREAM_ROLES.get(suffix)
 
 
-def wrap_weights_iterator(weights: Any, model_dir: str | Path | None,
-                          out_dtype: torch.dtype = torch.float16,
-                          ) -> Any:
-    """Turn a checkpoint iterator's VAQ entries back into the dense tensors the model expects.
+def wrap_weights_iterator(
+    weights: Any,
+    model_dir: str | Path | None,
+    out_dtype: torch.dtype = torch.float16,
+) -> Any:
+    """Turn a checkpoint iterator's VAQ entries back into dense tensors.
 
-    The four ``<name>.vaq_*`` byte streams arrive in shard order, which is not necessarily
-    together, so a name is held until its last stream lands. Everything the manifest does not
-    mention -- and every checkpoint without a manifest -- passes straight through untouched.
+    The four ``<name>.vaq_*`` byte streams arrive in shard order, which is not
+    necessarily together, so a name is held until its last stream lands.
+    Everything the manifest does not mention -- and every checkpoint without a
+    manifest -- passes straight through untouched.
 
-    Decoding here rather than in each layer is deliberate: the model's own ``load_weights`` and
-    every existing fp16 kernel keep working, so the format costs nothing in the compute path. It
-    also means a VAQ checkpoint cannot half-load: a missing stream raises when the iterator is
-    exhausted, before any layer has been handed a partially decoded weight.
+    Decoding here rather than in each layer is deliberate: the model's own
+    ``load_weights`` and every existing fp16 kernel keep working, so the format costs
+    nothing in the compute path. It also means a VAQ checkpoint cannot half-load: a
+    missing stream raises when the iterator is exhausted, before any layer has been
+    handed a partially decoded weight.
     """
     loaded = load_vaq_manifest(model_dir)
     if loaded is None:
@@ -738,31 +884,45 @@ def wrap_weights_iterator(weights: Any, model_dir: str | Path | None,
                     raise VaqError(f"{head}: stream {role} appeared twice")
                 slot[role] = tensor
                 if len(slot) == len(STREAM_SUFFIXES):
-                    yield head, _decode_entry(head, slot, wanted[head], containers, out_dtype)
+                    yield (
+                        head,
+                        _decode_entry(head, slot, wanted[head], containers, out_dtype),
+                    )
                     del pending[head]
                     seen.add(head)
                 continue
             if name in wanted:
                 raise VaqError(
-                    f"{name} is listed in {SIDECAR_NAME} as a VAQ tensor but the checkpoint "
-                    f"also ships it dense; refusing to guess which one the model should get")
+                    f"{name} is listed in {SIDECAR_NAME} as a VAQ tensor but the "
+                    f"checkpoint also ships it dense; refusing to guess which one "
+                    f"the model should get"
+                )
             yield name, tensor
         if pending:
-            raise VaqError("checkpoint ended with incomplete VAQ entries: "
-                           + ", ".join(sorted(f"{k} (have {sorted(v)})"
-                                              for k, v in pending.items())))
+            raise VaqError(
+                "checkpoint ended with incomplete VAQ entries: "
+                + ", ".join(
+                    sorted(f"{k} (have {sorted(v)})" for k, v in pending.items())
+                )
+            )
         missing = sorted(set(wanted) - seen)
         if missing:
-            raise VaqError(f"{SIDECAR_NAME} lists {len(missing)} tensor(s) the checkpoint never "
-                           f"supplied, e.g. {missing[:3]}")
+            raise VaqError(
+                f"{SIDECAR_NAME} lists {len(missing)} tensor(s) the checkpoint never "
+                f"supplied, e.g. {missing[:3]}"
+            )
 
     logger.info("VAQ: decoding %d tensors from %s at load time", len(wanted), model_dir)
     return generate()
 
 
-def _decode_entry(name: str, slot: dict[str, torch.Tensor], info: dict[str, Any],
-                  containers: dict[str, VaqContainer],
-                  out_dtype: torch.dtype = torch.float16) -> torch.Tensor:
+def _decode_entry(
+    name: str,
+    slot: dict[str, torch.Tensor],
+    info: dict[str, Any],
+    containers: dict[str, VaqContainer],
+    out_dtype: torch.dtype = torch.float16,
+) -> torch.Tensor:
     try:
         payload = VaqPayload(slot["codes"], slot["index"], slot["scale"], slot["meta"])
     except VaqError as exc:

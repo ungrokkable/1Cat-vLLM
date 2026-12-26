@@ -75,7 +75,7 @@ class VaqConfig(QuantizationConfig):
     # ------------------------------------------------------------------
 
     @classmethod
-    def get_name(cls) -> "QuantizationMethods":
+    def get_name(cls) -> QuantizationMethods:
         return "vaq"
 
     @classmethod
@@ -94,11 +94,9 @@ class VaqConfig(QuantizationConfig):
         return [SIDECAR_NAME]
 
     @classmethod
-    def from_config(cls, config: dict[str, Any]) -> "VaqConfig":
+    def from_config(cls, config: dict[str, Any]) -> VaqConfig:
         raw, containers = validate_sidecar(config, origin=SIDECAR_NAME)
-        spec_by_container = {
-            name: c.spec for name, c in containers.items()
-        }
+        spec_by_container = {name: c.spec for name, c in containers.items()}
         return cls(
             format_tag=str(raw["format"]),
             spec_by_container=spec_by_container,
@@ -113,7 +111,7 @@ class VaqConfig(QuantizationConfig):
         hf_quant_cfg: dict[str, Any],
         user_quant: str | None,
         hf_config: Any = None,
-    ) -> "QuantizationMethods | None":
+    ) -> QuantizationMethods | None:
         # Never claim a checkpoint implicitly.  A VAQ checkpoint is identified
         # by its sidecar, and vLLM only reaches this hook when config.json has
         # a quantization_config block, which the converter deliberately does
@@ -127,7 +125,7 @@ class VaqConfig(QuantizationConfig):
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
-    ) -> "QuantizeMethodBase | None":
+    ) -> QuantizeMethodBase | None:
         """VAQ has no per-layer method -- weights are decoded during loading.
 
         Returning ``None`` makes every layer fall back to its unquantized
