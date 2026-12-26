@@ -47,9 +47,11 @@ from typing import Any
 import torch
 
 from vllm.model_executor.layers.vaq import (
+    DECODE_CHUNK_ITEMS,
     VaqContainer,
     VaqError,
     VaqPayload,
+    _decode_chunk_rows,
     decode_scale,
     unpack_bits,
     unpack_fixed,
@@ -191,9 +193,21 @@ class VaqResident:
     # -- decode ----------------------------------------------------------------
 
     def decode_rows(
-        self, r0: int, r1: int, out_dtype: torch.dtype = torch.float16
+        self,
+        r0: int,
+        r1: int,
+        out_dtype: torch.dtype = torch.float16,
+        chunk_items: int | None = None,
     ) -> torch.Tensor:
-        """Dense ``[r1 - r0, k]`` for rows ``[r0, r1)``. Mirrors ``dequant``."""
+        """Dense ``[r1 - r0, k]`` for rows ``[r0, r1)``. Mirrors ``dequant``.
+
+        Walks row chunks for the same reason ``dequant`` does: ``unpack_bits``
+        builds one int64 per item, so an unbounded range on a fused expert bank
+        (512x1280x2560 = 1.68B items) asks for 12.5 GiB in a single
+        allocation. Row chunks are cheaper here than in ``dequant`` because
+        ``row_bits`` already maps a row straight to its bit position, so no
+        state has to be carried between chunks.
+        """
         if not (0 <= r0 <= r1 <= self.m):
             raise VaqError(f"row range [{r0}, {r1}) outside [0, {self.m})")
         spec = self.spec
@@ -202,32 +216,50 @@ class VaqResident:
 
         spr = self.k // spec.N
         bpr = self.k // spec.S
-        nc = (r1 - r0) * spr
-
-        curve = unpack_fixed(self.index, spec.idx, nc, bit_offset=r0 * spr * spec.idx)
-        if nc and int(curve.max()) >= spec.K:
-            raise VaqError(f"{self.name}: index stream names a curve outside the spec")
-
-        item_width = self.widths[curve].repeat_interleave(spec.N)
-        codes = unpack_bits(
-            self.codes,
-            item_width,
-            (r1 - r0) * self.k,
-            bit_offset=int(self.row_bits[r0]),
+        rows = _decode_chunk_rows(
+            r1 - r0, self.k, DECODE_CHUNK_ITEMS if chunk_items is None else chunk_items
         )
-        mag_idx = codes & ((1 << (item_width - 1)) - 1)
-        neg = (codes >> (item_width - 1)).bool()
-        starts = self.level_offsets[curve].repeat_interleave(spec.N)
-        levels = self.levels[starts + mag_idx]
-        levels = torch.where(neg, -levels, levels)
+        out = torch.empty(
+            (r1 - r0, self.k), dtype=torch.float32, device=self.codes.device
+        )
 
-        # scale is fixed-width, so unpacking just these blocks is the same
-        # arithmetic as slicing the whole-tensor result.
-        nb = (r1 - r0) * bpr
-        scode = unpack_fixed(self.scale, spec.Q, nb, bit_offset=r0 * bpr * spec.Q)
-        scale = decode_scale(self.base, self.family, scode, spec.Q)
+        for a in range(r0, r1, rows):
+            b = min(r1, a + rows)
+            nc = (b - a) * spr
 
-        out = (levels.view(-1, spec.S) * scale.unsqueeze(1)).view(r1 - r0, self.k)
+            curve = unpack_fixed(
+                self.index, spec.idx, nc, bit_offset=a * spr * spec.idx
+            )
+            if nc and int(curve.max()) >= spec.K:
+                raise VaqError(
+                    f"{self.name}: index stream names a curve outside the spec"
+                )
+
+            item_width = self.widths[curve].repeat_interleave(spec.N)
+            codes = unpack_bits(
+                self.codes,
+                item_width,
+                (b - a) * self.k,
+                bit_offset=int(self.row_bits[a]),
+            )
+            mag_idx = codes & ((1 << (item_width - 1)) - 1)
+            neg = (codes >> (item_width - 1)).bool()
+            starts = self.level_offsets[curve].repeat_interleave(spec.N)
+            levels = self.levels[starts + mag_idx]
+            levels = torch.where(neg, -levels, levels)
+
+            # scale is fixed-width, so unpacking just these blocks is the same
+            # arithmetic as slicing the whole-tensor result.
+            scode = unpack_fixed(
+                self.scale, spec.Q, (b - a) * bpr, bit_offset=a * bpr * spec.Q
+            )
+            scale = decode_scale(self.base, self.family, scode, spec.Q)
+
+            out[a - r0 : b - r0] = (levels.view(-1, spec.S) * scale.unsqueeze(1)).view(
+                b - a, self.k
+            )
+            del curve, item_width, codes, mag_idx, neg, starts, levels, scode, scale
+
         return out.to(out_dtype)
 
     def decode(self, out_dtype: torch.dtype = torch.float16) -> torch.Tensor:

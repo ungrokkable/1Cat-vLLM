@@ -767,6 +767,30 @@ def test_resident_row_window_is_bit_identical_to_dequant(name, split):
 
 
 @pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+@pytest.mark.parametrize("chunk_items", [1, 5, 64, 4096])
+def test_resident_chunked_decode_is_bit_identical(name, chunk_items):
+    """Internal chunking must not disturb a single bit.
+
+    ``decode_rows`` walks row sub-chunks to bound its temporaries, and each chunk
+    re-derives its own code bit position from ``row_bits`` and its own index and
+    scale bit offsets. An off-by-one in any of those three is silent corruption,
+    and the unbounded path cannot catch it because it never splits. A chunk size
+    of 1 row is the harshest case the arithmetic can be given.
+    """
+    rec = MANIFEST["tensors"][name]
+    ref = dequant(
+        _payload(name),
+        CONTAINERS[rec["container"]],
+        tuple(rec["shape"]),
+        out_dtype=torch.float16,
+    )
+    res = _resident(name)
+    got = res.decode_rows(0, res.m, torch.float16, chunk_items=chunk_items)
+    assert got.shape == ref.shape
+    assert torch.equal(got.view(ref.shape), ref)
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
 def test_resident_offsets_are_sealed_by_the_code_stream_length(name):
     """A disagreeing index stream must fail loudly, not decode to wrong numbers.
 
