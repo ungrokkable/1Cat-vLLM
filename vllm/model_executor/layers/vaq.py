@@ -28,7 +28,9 @@ Three bit streams plus two scalars per tensor, and one shared table per containe
 The decoder never sees a threshold. It reads the index, which names a curve, which names a width,
 which says how many bits the next ``N`` codes occupy. That is the whole trick: the routing
 decision is already paid for by the index field, so adaptivity costs nothing at decode time
-beyond one table lookup. ``Q`` is likewise not free -- VAQ fixes it at ``max(max w_r, 5) - 1``.
+beyond one table lookup. ``Q`` is likewise not free -- it costs ``Q/S`` b/p -- but it is not
+tied to the region widths either. The default is ``max(max w_r, 5) - 1``; a container may
+override it, and ``from_dict`` honours whatever the sidecar says.
 
 FAIL CLOSED
 -----------
@@ -105,12 +107,20 @@ class VaqError(ValueError):
 # --------------------------------------------------------------------------------------------
 
 class VaqSpec:
-    """``(S, N, K: [(w0:k0), (w1:k1), ...])``, regions in order of increasing amplitude."""
+    """``(S, N, K: [(w0:k0), (w1:k1), ...])``, regions in order of increasing amplitude.
+
+    `q` is the scale-code width. It defaults to the VAQ sec. 6 rule,
+    `max(max w_r, 5) - 1`, but a checkpoint may carry it explicitly: what Q has
+    to cover is the tensor population's dynamic range, which the rule does not
+    measure. `from_dict` always passes the sidecar's value, so the rule only
+    applies to specs built from a bare spec string.
+    """
 
     __slots__ = ("S", "N", "regions", "K", "idx", "Q", "nsub_per_block",
                  "region_of_curve", "width_of_curve", "curve_base")
 
-    def __init__(self, S: int, N: int, regions: list[tuple[int, int]]) -> None:
+    def __init__(self, S: int, N: int, regions: list[tuple[int, int]],
+                 q: int | None = None) -> None:
         regions = tuple((int(w), int(k)) for w, k in regions)
         if S <= 0 or N <= 0 or S % N:
             raise VaqError(f"VAQ spec needs S % N == 0, got S={S} N={N}")
@@ -118,6 +128,8 @@ class VaqSpec:
             raise VaqError("a VAQ spec needs at least one region")
         if any(w < 1 or k < 1 or w > MAX_CODE_WIDTH for w, k in regions):
             raise VaqError(f"VAQ region widths must be in 1..{MAX_CODE_WIDTH}, got {regions}")
+        if q is not None and int(q) < 2:
+            raise VaqError(f"VAQ scale-code width must be >= 2, got {q}")
         widths = [w for w, _k in regions]
         if any(b <= a for a, b in zip(widths, widths[1:])):
             raise VaqError(f"VAQ regions must increase in width, got {regions}")
@@ -128,7 +140,7 @@ class VaqSpec:
         self.K = sum(k for _w, k in regions)
         # ceil, not int(): int(log2(3)) == 1, which would name a 3-curve region with one bit.
         self.idx = int(math.ceil(math.log2(self.K) - 1e-9))
-        self.Q = max(max(widths), 5) - 1
+        self.Q = int(q) if q is not None else max(max(widths), 5) - 1
         self.nsub_per_block = self.S // self.N
 
         region_of: list[int] = []
@@ -160,14 +172,22 @@ class VaqSpec:
 
     def to_dict(self) -> dict[str, Any]:
         return {"S": self.S, "N": self.N,
-                "regions": [[w, k] for w, k in self.regions], "text": str(self)}
+                "regions": [[w, k] for w, k in self.regions],
+                "q": self.Q, "text": str(self)}
 
     @staticmethod
     def from_dict(d: dict[str, Any]) -> VaqSpec:
-        return VaqSpec(int(d["S"]), int(d["N"]), [(int(w), int(k)) for w, k in d["regions"]])
+        # `q` is authoritative rather than re-derived: a container may carry a
+        # scale-code width its region widths do not imply, and decoding it with
+        # the rule's value would read the scale stream at the wrong stride and
+        # corrupt every weight in the tensor.
+        q = d.get("q")
+        return VaqSpec(int(d["S"]), int(d["N"]),
+                       [(int(w), int(k)) for w, k in d["regions"]],
+                       q=None if q is None else int(q))
 
     @staticmethod
-    def parse(text: str) -> VaqSpec:
+    def parse(text: str, q: int | None = None) -> VaqSpec:
         """``"(64, 4, 4: [(3:1), (4:3)])"`` -> VaqSpec.
 
         The sidecar itself stores the structured form; this reads the spelling
@@ -193,10 +213,15 @@ class VaqSpec:
             if not wsep or not w.strip().isdigit() or not k.strip().isdigit():
                 raise VaqError(f"malformed region {chunk!r} in {text!r}")
             pairs.append((int(w.strip()), int(k.strip())))
-        spec = VaqSpec(S, N, pairs)
+        spec = VaqSpec(S, N, pairs, q=q)
         if spec.K != K:
             raise VaqError(f"{text} declares K={K} but its regions sum to {spec.K}")
         return spec
+
+    @property
+    def q_rule(self) -> int:
+        """The Q the sec. 6 rule would produce, so an override is reportable."""
+        return max(max(w for w, _k in self.regions), 5) - 1
 
 
 def _cumsum(values: list[int]) -> list[int]:
