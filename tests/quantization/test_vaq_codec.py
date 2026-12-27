@@ -714,7 +714,13 @@ def test_vaq_config_is_inert_without_the_row_kernels():
     if vaq_module.has_vaq_row_ops():
         pytest.skip("this build has the row kernels; see the claiming tests")
     linear = object.__new__(ReplicatedLinear)
-    assert monkey.get_quant_method(linear, "fixture.attn.in_proj_a") is None
+    # "Inert" means unquantized, not declined. LinearBase raises when a quant
+    # config hands it None, so declining a linear is expressed by handing it
+    # UnquantizedLinearMethod -- see the docstring on get_quant_method.
+    assert isinstance(
+        monkey.get_quant_method(linear, "fixture.attn.in_proj_a"),
+        UnquantizedLinearMethod,
+    )
     assert monkey.get_quant_method(torch.nn.LayerNorm(4), "norm") is None
     assert monkey.get_quant_method(SimpleNamespace(), "whatever") is None
 
@@ -1737,11 +1743,12 @@ def _fake_moe() -> FusedMoE:
 
     ``get_quant_method`` reads nothing off a fused block but its class and its
     ``moe_config``, and a real one insists on a process group, a vllm config and
-    a router. ``moe_config`` is what the method is handed as ``self.moe``; no
-    test here calls the forward, so it stays None.
+    a router. ``moe_config`` is what the method is handed as ``self.moe``, and the
+    method reads the parallel layout out of it at construction -- so it has to be
+    a real-shaped stub, not None, even for a test that only checks the class.
     """
     layer = object.__new__(FusedMoE)
-    layer.moe_config = None
+    layer.moe_config = _fused_moe_config()
     return layer
 
 
@@ -1814,8 +1821,27 @@ class _FakeMoELayer(torch.nn.Module):
         return int(self.expert_map[expert_id])
 
 
+def _fused_moe_config(tp_size: int = 1, ep_size: int = 4,
+                intermediate_size_per_partition: int = 8) -> SimpleNamespace:
+    """The slice of ``FusedMoEConfig`` that ``VaqFusedMoEMethod`` reads.
+
+    A real one is built by ``FusedMoE.__init__`` from a vllm config and a process
+    group. The method only ever touches ``moe_parallel_config`` at construction
+    and the shapes at load time, and both are plain dataclasses.
+    """
+    return SimpleNamespace(
+        hidden_dim=2560,
+        intermediate_size_per_partition=intermediate_size_per_partition,
+        is_act_and_mul=True,
+        moe_parallel_config=SimpleNamespace(
+            tp_size=tp_size, ep_size=ep_size, use_ep=tp_size == 1,
+        ),
+    )
+
+
 def _moe_method(experts: int) -> VaqFusedMoEMethod:
-    method = VaqFusedMoEMethod(_claiming_config(), None, "layers.0.mlp.experts")
+    method = VaqFusedMoEMethod(
+        _claiming_config(), _fused_moe_config(), "layers.0.mlp.experts")
     method._num_local_experts = experts
     return method
 
@@ -1869,7 +1895,7 @@ def test_a_fused_moe_loader_takes_blobs_and_refuses_dense_weights():
     packed -- has to name the layer rather than quietly write zeros.
     """
     config = _claiming_config()
-    method = VaqFusedMoEMethod(config, None, "layers.0.mlp.experts")
+    method = VaqFusedMoEMethod(config, _fused_moe_config(), "layers.0.mlp.experts")
     layer = _FakeMoELayer(list(range(4)))
     method.create_weights(
         layer,
@@ -2008,7 +2034,8 @@ def _expert_blob() -> torch.Tensor:
 
 def _moe_method_with_loader():
     """A method and layer wired up exactly as `create_weights` wires a real one."""
-    method = VaqFusedMoEMethod(_claiming_config(), None, "layers.0.mlp.experts")
+    method = VaqFusedMoEMethod(
+        _claiming_config(), _fused_moe_config(), "layers.0.mlp.experts")
     layer = _FakeMoELayer(list(range(4)))
     method.create_weights(
         layer,
@@ -2023,7 +2050,7 @@ def _moe_method_with_loader():
 def test_a_fused_moe_layer_refuses_a_half_loaded_block():
     """A block that got one of its two banks must not run."""
     config = _claiming_config()
-    method = VaqFusedMoEMethod(config, None, "layers.0.mlp.experts")
+    method = VaqFusedMoEMethod(config, _fused_moe_config(), "layers.0.mlp.experts")
     layer = _FakeMoELayer(list(range(4)))
     method.create_weights(
         layer,
@@ -2039,6 +2066,40 @@ def test_a_fused_moe_layer_refuses_a_half_loaded_block():
     layer._vaq_banks["w13"] = blob
     with pytest.raises(VaqError, match="w13"):
         method.process_weights_after_loading(layer)
+
+
+def test_packed_experts_refuse_tensor_parallelism():
+    """A rank must own whole experts, because a packed stream cuts on rows only.
+
+    This is the failure that ended the second serve: the checkpoint's fused bank
+    is the full ``[512, 1280, 2560]``, and at TP=4 without expert parallelism the
+    layer wants ``(320, 2560)``. That surfaced as a shape mismatch saying the bank
+    had to be ``[gate; up]`` along its rows, which was true but useless -- the real
+    problem was the launch flags. The guard has to name them, and has to fire in
+    ``create_weights`` rather than after every bank has streamed past.
+    """
+    method = VaqFusedMoEMethod(
+        _claiming_config(), _fused_moe_config(tp_size=4, ep_size=1), "experts")
+    layer = _FakeMoELayer(list(range(4)))
+    with pytest.raises(VaqError, match="enable-expert-parallel"):
+        method.create_weights(
+            layer,
+            num_experts=4,
+            hidden_size=2560,
+            intermediate_size_per_partition=2,
+            params_dtype=torch.float16,
+        )
+
+
+def test_expert_parallelism_is_accepted_without_a_word():
+    """The same construction under EP must pass silently.
+
+    Without this, a guard that simply always raised would satisfy the test above.
+    EP is the configuration that works, so it has to be exercised, not assumed.
+    """
+    method, layer = _moe_method_with_loader()
+    assert method._tp_size == 1
+    assert layer._vaq_banks == {}          # create_weights ran to completion
 
 
 def _routed_method(keep: list[int], n_experts: int):

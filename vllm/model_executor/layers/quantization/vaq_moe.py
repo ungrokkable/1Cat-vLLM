@@ -115,6 +115,38 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         self._shape13: tuple[int, int] = (0, 0)
         self._shape2: tuple[int, int] = (0, 0)
         self._num_local_experts = 0
+        # Read once, here, because the parallel config is a plain dataclass that
+        # survives into the worker, unlike anything derived at load time.
+        self._tp_size = int(moe.moe_parallel_config.tp_size)
+
+    def _refuse_tensor_parallel(self) -> None:
+        """Fail here if the experts are split along a dimension VAQ cannot cut.
+
+        A packed stream is a bit sequence with a per-block scale, so it can be
+        sliced along its ROW axis and nowhere else. Under expert parallelism
+        ``FusedMoEParallelConfig`` sets ``tp_size = 1`` -- "each device owns a set
+        of experts fully" -- so each rank gets whole experts and every slice VAQ
+        needs is a row slice. Under plain tensor parallelism the split is down the
+        intermediate dimension instead: ``w13`` loses columns and ``w2`` loses its
+        last dimension entirely, which no amount of repacking fixes without
+        decoding. It would also undo the point of VAQ -- w2 at TP=4 costs
+        512x2560x160 fp16 = 419 MB per expert per layer, ~20 GiB per rank across
+        the 49 MoE layers, on a card with 32 GB.
+
+        So this is a limit of the format, not an unimplemented convenience.
+        """
+        if self._tp_size <= 1:
+            return
+        pc = self.moe.moe_parallel_config
+        raise VaqError(
+            f"{self.prefix}: packed experts with tensor parallelism across "
+            f"{self._tp_size} ranks. VAQ slices a packed stream along its rows "
+            f"only, so it can hand a rank whole experts but not a slice of every "
+            f"expert: w2 would have to be decoded to keep its last dimension "
+            f"sharded. Launch with --enable-expert-parallel, which makes each "
+            f"rank own a subset of the experts in full (tp_size 1, ep_size "
+            f"{pc.ep_size})."
+        )
 
     # ------------------------------------------------------------------
     # construction
@@ -137,6 +169,10 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         a tensor. The shapes do not, because nothing reads them -- see the module
         docstring for why the real weights cannot live in a parameter.
         """
+        # Before registering anything: a wrong parallel layout is worth saying so
+        # about, and saying it here costs nothing rather than after 95 GiB streams.
+        self._refuse_tensor_parallel()
+
         self._num_local_experts = int(num_experts)
         layer._vaq_out_dtype = params_dtype
         layer._vaq_banks: dict[str, torch.Tensor] = {}
