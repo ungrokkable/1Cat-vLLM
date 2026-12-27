@@ -83,6 +83,23 @@ _GATE_UP_SHARDS = frozenset({"w1", "w3"})
 _DOWN_SHARDS = frozenset({"w2"})
 
 
+def _same_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether two tensors are the same bytes, not the same Python object.
+
+    ``FusedMoE.load_weights`` hands the gate/up bank over twice, once as ``w1``
+    and once as ``w3``, and it cannot hand over the same object: a packed blob is
+    1-D, so the loader's ``dim() == 3`` fused branch does not apply and it falls
+    through to ``loaded_weight.unsqueeze(0).unbind()``, which mints a fresh view
+    per call. Measured on the server: two calls, same ``data_ptr``, same
+    ``numel``, ``is`` False. Comparing identity made the guard below fire on every
+    real MoE layer, on the first boot that ever reached one with packing on.
+
+    Storage pointer plus length is the right question. Two banks that genuinely
+    differ cannot share both.
+    """
+    return a.data_ptr() == b.data_ptr() and a.numel() == b.numel()
+
+
 class VaqFusedMoEMethod(FusedMoEMethodBase):
     """A ``FusedMoE`` whose expert banks stay compressed in VRAM."""
 
@@ -145,12 +162,14 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         ``unsqueeze(0)``d and consumed as expert 0 of a one-expert model, silently
         leaving 511 experts uninitialised.
 
-        The gate/up mapping calls this twice with the *same* blob, once as shard
-        ``w1`` and once as shard ``w3``, with ``expert_id`` repurposed as the index
-        into ``chunk(2, dim=1)``. That split runs along the bank's row axis, which
-        is the axis VAQ slices exactly, so the stored bank already *is* the
-        ``[gate; up]`` layout the kernel wants: the second call is redundant
-        rather than something to reconcile.
+        The gate/up mapping calls this twice with the *same bytes*, once as shard
+        ``w1`` and once as shard ``w3`` -- though not the same tensor object, since
+        a blob is 1-D and the loader's ``unbind()`` mints a fresh view per call
+        (see :func:`_same_storage`). That split would run along the bank's row
+        axis, which is the axis VAQ slices exactly, so the stored bank already
+        *is* the ``[gate; up]`` layout the kernel wants: the second call is
+        redundant rather than something to reconcile, and ``expert_id`` -- which
+        the loader repurposes as the ``chunk(2, dim=1)`` index -- is ignored.
         """
 
         def weight_loader(
@@ -181,7 +200,7 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
                     f"not {shard_id!r}"
                 )
             prev = layer._vaq_banks.get(key)
-            if prev is not None and prev is not loaded_weight:
+            if prev is not None and not _same_storage(prev, loaded_weight):
                 raise VaqError(
                     f"{self.prefix}: two different packed banks arrived for {key}; "
                     f"a fused expert block is one tensor"

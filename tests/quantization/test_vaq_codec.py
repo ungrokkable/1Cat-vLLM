@@ -1715,6 +1715,7 @@ def test_config_recognises_a_weight_outside_any_layer_under_either_root(prefix):
 from vllm.model_executor.layers.fused_moe import FusedMoE  # noqa: E402
 from vllm.model_executor.layers.quantization.vaq_moe import (  # noqa: E402
     VaqFusedMoEMethod,
+    _same_storage,
 )
 
 
@@ -1884,10 +1885,14 @@ def test_a_fused_moe_loader_takes_blobs_and_refuses_dense_weights():
     blob = pack_blob(name, rec["container"], (4, 16, 2560), _payload(name))
     w13 = layer.w13_weight
     # gate_up_proj arrives twice, as w1 then w3, with expert_id as the chunk index.
+    # Each hand-off goes through the loader's own `unsqueeze(0).unbind()`, which
+    # is what the real FusedMoE.load_weights does to a 1-D blob -- passing `blob`
+    # twice here is what let this test stay green while every real MoE layer
+    # raised. See test_a_fused_moe_layer_tolerates_a_fresh_view_of_the_same_bank.
     for shard, eid in [("w1", 0), ("w3", 1)]:
         assert w13.weight_loader(
             param=w13,
-            loaded_weight=blob,
+            loaded_weight=blob.unsqueeze(0).unbind()[0],
             weight_name="mlp.experts.w13_weight",
             shard_id=shard,
             expert_id=eid,
@@ -1896,14 +1901,14 @@ def test_a_fused_moe_loader_takes_blobs_and_refuses_dense_weights():
     w2 = layer.w2_weight
     w2.weight_loader(
         param=w2,
-        loaded_weight=blob,
+        loaded_weight=blob.unsqueeze(0).unbind()[0],
         weight_name="mlp.experts.w2_weight",
         shard_id="w2",
         expert_id=0,
         return_success=True,
     )
-    assert layer._vaq_banks["w13"] is blob
-    assert layer._vaq_banks["w2"] is blob
+    assert _same_storage(layer._vaq_banks["w13"], blob)
+    assert _same_storage(layer._vaq_banks["w2"], blob)
 
     with pytest.raises(VaqError, match="layers.0.mlp.experts"):
         w13.weight_loader(
@@ -1923,6 +1928,96 @@ def test_a_fused_moe_loader_takes_blobs_and_refuses_dense_weights():
             expert_id=0,
             return_success=True,
         )
+
+
+def test_a_fused_moe_layer_tolerates_a_fresh_view_of_the_same_bank():
+    """The same bank handed over as two different objects is still one bank.
+
+    The first boot that reached a real MoE layer with packing on died with
+    "two different packed banks arrived for w13". Nothing was wrong with the
+    checkpoint -- it ships exactly one `gate_up_proj` per layer. The guard was
+    asking the wrong question: a blob is 1-D, so `FusedMoE.load_weights` skips
+    its `dim() == 3` fused branch and runs `unsqueeze(0).unbind()`, which mints
+    a new view per call. Measured on the server: same `data_ptr`, same `numel`,
+    `is` False.
+
+    The test that should have caught this passed `blob` twice, because it was
+    written from what I believed the loader did rather than from its code. That
+    is why this one builds its tensors the way the loader does.
+    """
+    method, layer = _moe_method_with_loader()
+    w13 = layer.w13_weight
+    blob = _expert_blob()
+
+    first = blob.unsqueeze(0).unbind()[0]
+    second = blob.unsqueeze(0).unbind()[0]
+    assert first is not second, "the loader's own transformation must produce a new view"
+    assert _same_storage(first, second)
+
+    for shard, eid in [("w1", 0), ("w3", 1)]:
+        assert w13.weight_loader(
+            param=w13,
+            loaded_weight={"w1": first, "w3": second}[shard],
+            weight_name="mlp.experts.w13_weight",
+            shard_id=shard,
+            expert_id=eid,
+            return_success=True,
+        )
+    assert _same_storage(layer._vaq_banks["w13"], blob)
+
+
+def test_a_fused_moe_layer_still_refuses_two_real_banks():
+    """Relaxing identity to storage must not silence the guard it replaced.
+
+    Two banks over the same key is a checkpoint or claiming fault worth stopping
+    for, so the check has to keep firing when the bytes genuinely differ.
+    """
+    method, layer = _moe_method_with_loader()
+    w13 = layer.w13_weight
+    blob = _expert_blob()
+    w13.weight_loader(
+        param=w13,
+        loaded_weight=blob,
+        weight_name="mlp.experts.w13_weight",
+        shard_id="w1",
+        expert_id=0,
+        return_success=True,
+    )
+    other = pack_blob(
+        EXPERT,
+        MANIFEST["tensors"][EXPERT]["container"],
+        (4, 16, 2560),
+        _payload(EXPERT),
+    )
+    assert not _same_storage(blob, other)
+    with pytest.raises(VaqError, match="two different packed banks"):
+        w13.weight_loader(
+            param=w13,
+            loaded_weight=other,
+            weight_name="mlp.experts.w13_weight",
+            shard_id="w3",
+            expert_id=1,
+            return_success=True,
+        )
+
+
+def _expert_blob() -> torch.Tensor:
+    rec = MANIFEST["tensors"][EXPERT]
+    return pack_blob(EXPERT, rec["container"], (4, 16, 2560), _payload(EXPERT))
+
+
+def _moe_method_with_loader():
+    """A method and layer wired up exactly as `create_weights` wires a real one."""
+    method = VaqFusedMoEMethod(_claiming_config(), None, "layers.0.mlp.experts")
+    layer = _FakeMoELayer(list(range(4)))
+    method.create_weights(
+        layer,
+        num_experts=4,
+        hidden_size=2560,
+        intermediate_size_per_partition=8,
+        params_dtype=torch.float16,
+    )
+    return method, layer
 
 
 def test_a_fused_moe_layer_refuses_a_half_loaded_block():
