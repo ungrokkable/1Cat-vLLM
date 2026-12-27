@@ -1407,6 +1407,14 @@ def test_packed_layer_concatenates_merged_shards_in_order():
     The two blobs are handed over as shard 1 then shard 0, so a loader that
     simply kept insertion order would swap the two halves of the output -- and
     every test that checks a single shard would still pass.
+
+    Compared with a tolerance rather than bit-for-bit, unlike the single-shard
+    tests. ``apply`` multiplies each shard on its own; the reference multiplies
+    once against the concatenated weight. Same arithmetic per column, but a
+    different N, and an fp16 GEMM picks its blocking from N -- so the last bit
+    is not stable. Measured on this torch: 10 of 40 seeds disagree, worst by
+    2.4e-04. A swapped shard is off by 3.37, so this still cannot miss the bug
+    it is here for.
     """
     method, layer = _load_packed([ATTN, EXPERT], [1, 0])
     x = torch.randn(2, 2560, dtype=torch.float16)
@@ -1415,7 +1423,7 @@ def test_packed_layer_concatenates_merged_shards_in_order():
         [_dense_weight(EXPERT).t(), _dense_weight(ATTN).t()], dim=1
     )
     assert got.shape == (2, 48 + 64)
-    assert torch.equal(got, want)
+    assert torch.allclose(got, want, rtol=1e-3, atol=1e-4)
 
 
 def test_packed_layer_is_contiguous_across_ranks():
