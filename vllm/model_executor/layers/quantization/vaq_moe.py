@@ -60,6 +60,13 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.vaq import VaqConfig
 
 
+def _resolve_device(d: torch.device) -> torch.device:
+    """``cuda`` and ``cuda:0`` are the same card; ``!=`` reports otherwise."""
+    if d.type == "cuda" and d.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return d
+
+
 def _stream_is_capturing(x: torch.Tensor) -> bool:
     """Whether this tensor's stream is mid CUDA-graph capture.
 
@@ -363,6 +370,17 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         # torch reports for them is a corrupt graph or a silent wrong answer
         # rather than something anyone would trace back to here. Saying so now
         # costs nothing and turns a week of debugging into one line.
+        dev = _resolve_device(self._w13[0].codes.device)
+        if dev != _resolve_device(x.device):
+            raise VaqError(
+                f"{self.prefix}: the packed experts live on {dev} but the forward "
+                f"is running on {x.device}. Nothing would crash -- every expert "
+                f"would simply decode on the wrong device, at roughly a hundredth "
+                f"of the speed of computing at all. The experts are cut onto "
+                f"whatever device the placeholder parameter had after the loader "
+                f"moved it, so this means the layer was never moved."
+            )
+
         if _stream_is_capturing(x):
             raise VaqError(
                 f"{self.prefix}: the VAQ routed-expert path cannot run inside a "

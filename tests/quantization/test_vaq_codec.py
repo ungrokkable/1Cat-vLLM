@@ -1881,6 +1881,31 @@ def test_a_fused_moe_step_decodes_and_renumbers_only_the_routed_experts(monkeypa
     assert torch.equal(seen["weights"], topk_weights)
 
 
+def test_the_routed_expert_path_refuses_weights_on_the_wrong_device():
+    """A resident left on the wrong device does not crash -- it just crawls.
+
+    The experts are cut onto whatever device the placeholder parameter happened
+    to have after the loader moved it, which is the compute device only because
+    the loader moved it. If that ever stops holding, every expert decodes
+    somewhere else at roughly a hundredth of the speed of computing at all, and
+    the model is merely unusable rather than wrong. That is worth refusing over
+    running, and the meta device stands in for a second card here.
+    """
+    method, layer, _bank, _per, cols = _routed_method([1, 3], 4)
+    for res in method._w13 + method._w2:
+        res.codes = res.codes.to("meta")
+
+    with pytest.raises(VaqError, match="live on"):
+        method.apply(
+            layer=layer,
+            x=torch.zeros(2, cols, dtype=torch.float16),
+            topk_weights=torch.rand(2, 3, dtype=torch.float32),
+            topk_ids=torch.tensor([[1, 3, 0], [2, 3, 1]], dtype=torch.int64),
+            shared_experts=None,
+            shared_experts_input=None,
+        )
+
+
 def test_the_routed_expert_path_refuses_to_run_inside_a_cuda_graph(monkeypatch):
     """Which experts to decode depends on this step's tokens, so the count is
     read back to the host and the scratch is sized by it. A capture cannot
