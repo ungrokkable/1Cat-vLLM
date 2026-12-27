@@ -13,14 +13,10 @@ them per tensor:
   streams are the resident weight, and dense values only ever exist inside a
   bounded scratch buffer.  This is what VAQ is for -- it is the difference
   between holding 2.9 GB of attention weights and holding 12 GB of them.
-* **Decoded at load.**  Everything else -- and every rank-2 weight whose layer
-  declines it -- is expanded back to fp16 while it streams off disk, so the
-  model is constructed exactly as an unquantized one and every existing kernel
-  path is used unchanged.
-
-Rank-3 tensors (the fused expert banks) always take the second path today.  They
-are 95% of a real checkpoint's bytes, so ``--quantization vaq`` still cannot boot
-the full model until a ``FusedMoE`` method consumes them packed; see VAQ.md.
+  Rank-3 expert banks are packed too, and :mod:`.vaq_moe` cuts them per expert.
+* **Decoded at load.**  Any weight whose layer declines it is expanded back to
+  fp16 while it streams off disk, so the model is constructed exactly as an
+  unquantized one and every existing kernel path is used unchanged.
 
 Packing is opt-in and only this config can opt in, because only it knows a layer
 will be there to receive the result: :func:`request_packed_weights` is what keeps
@@ -195,11 +191,19 @@ class VaqConfig(QuantizationConfig):
         # Which weights can be claimed by name, and which modules hold packed
         # weights that no name can reach (the merged ones). Both come from the
         # manifest alone, before any layer exists.
-        packed = packed_tensor_names(tensors)
+        #
+        # Only rank-2 names may claim a *linear*. A rank-3 bank is named
+        # `<owner>.gate_up_proj`, so its owner -- `mlp.experts` -- would
+        # otherwise join the merged-module claim set, where any merged linear
+        # under `mlp` could meet it.
+        packed = packed_tensor_names(tensors, ranks=(2,))
         self._packed_names = {_weight_rel(n) for n in packed}
         self._packed_owners = {_owner(n) for n in packed}
-        self.packed = request_packed_weights(bool(packed))
-        if packed and not self.packed:
+        self._moe_owners = {
+            _owner(n) for n in packed_tensor_names(tensors, ranks=(3,))
+        }
+        self.packed = request_packed_weights(bool(packed or self._moe_owners))
+        if (packed or self._moe_owners) and not self.packed:
             logger.info(
                 "VAQ: this build has no sm70 row kernels, so every tensor decodes "
                 "densely at load; the packed path is unavailable"
@@ -261,7 +265,8 @@ class VaqConfig(QuantizationConfig):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
-        """Give a packed weight's owner :class:`VaqLinearMethod`, and nobody else.
+        """Give a packed weight's owner :class:`VaqLinearMethod`, or a fused
+        expert block :class:`VaqFusedMoEMethod`, and nobody else.
 
         The test is the layer's own layer-relative name where one exists, and its
         *owner* only for merged modules, because a merged module has no
@@ -276,12 +281,25 @@ class VaqConfig(QuantizationConfig):
         a sibling of a VAQ weight, and shape-only matching is worse still -- this
         checkpoint's router gate is 512x2560, exactly its ``k_proj``.
 
-        Rank-3 expert banks are not claimed. ``FusedMoE`` has no packed VAQ
-        method yet, so those tensors decode densely like they always did.
+        A ``FusedMoE`` is matched by its own layer-relative name against the
+        owners of the rank-3 banks, which is ``mlp.experts`` for a Qwen-style
+        block. It is tested before the linear branch because ``FusedMoE`` is not a
+        ``LinearBase``, and the two claim sets are disjoint by rank.
         """
-        if not self.packed or not isinstance(layer, LinearBase):
+        if not self.packed:
             return None
         rel = _weight_rel(prefix)
+        if self._moe_owners and rel in self._moe_owners:
+            from vllm.model_executor.layers.fused_moe import FusedMoE
+            from vllm.model_executor.layers.quantization.vaq_moe import (
+                VaqFusedMoEMethod,
+            )
+
+            if isinstance(layer, FusedMoE):
+                return VaqFusedMoEMethod(self, layer.moe_config, prefix)
+            return None
+        if not isinstance(layer, LinearBase):
+            return None
         if rel in self._packed_names:
             return VaqLinearMethod(self, prefix)
         if isinstance(layer, (MergedColumnParallelLinear, QKVParallelLinear)):

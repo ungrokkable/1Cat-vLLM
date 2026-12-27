@@ -1051,26 +1051,31 @@ def packed_weights_requested() -> bool:
     return _PACKED_REQUESTED
 
 
-def packed_tensor_names(tensors: dict[str, Any]) -> set[str]:
+def packed_tensor_names(
+    tensors: dict[str, Any], ranks: tuple[int, ...] = (2, 3)
+) -> set[str]:
     """Which manifest entries stay packed instead of decoding at load time.
 
-    Rank 2, which is the whole of it and is deliberately a rule about the
-    manifest alone rather than about the model: the weights iterator and
-    :class:`VaqConfig` have to agree on this set without talking to each other,
-    and a name the iterator packs that no layer claims -- or the reverse -- is a
-    load that dies in the middle.
+    Deliberately a rule about the manifest alone rather than about the model:
+    the weights iterator and :class:`VaqConfig` have to agree on this set
+    without talking to each other, and a name the iterator packs that no layer
+    claims -- or the reverse -- is a load that dies in the middle.
 
-    Rank 2 is exactly the set of ordinary matrix weights: attention and
-    linear-attention projections, the hyper-connection mixes, the shared expert.
-    Rank 3 is a fused ``[512, 1280, 2560]`` expert bank, which is 95% of the
-    checkpoint's bytes and needs a ``FusedMoE`` method that does not exist yet.
-    Those keep decoding densely, which is why ``--quantization vaq`` cannot boot
-    the full model until that lands.
+    Rank 2 is the set of ordinary matrix weights: attention and linear-attention
+    projections, the hyper-connection mixes, the shared expert. Rank 3 is a fused
+    ``[512, 1280, 2560]`` expert bank, which is 95% of the checkpoint's bytes and
+    is taken apart per expert by :class:`VaqFusedMoEMethod` rather than being
+    decoded whole.
+
+    ``ranks`` exists because the two ranks are claimed by different kinds of
+    layer. :class:`VaqConfig` matches rank-2 names against *linear* layers, and
+    letting rank-3 names into that comparison would let an expert bank's name
+    claim an unrelated linear that happened to share its owner.
     """
     return {
         name
         for name, info in tensors.items()
-        if isinstance(info, dict) and len(info.get("shape") or ()) == 2
+        if isinstance(info, dict) and len(info.get("shape") or ()) in ranks
     }
 
 
@@ -1103,16 +1108,17 @@ def wrap_weights_iterator(
     it packed and computes from the codes; anything that does not claim it gets
     it decoded in place, so the fallback costs nothing and needs no flag.
 
-    Rank-3 entries -- the fused expert banks -- still decode here, because no
-    ``FusedMoE`` method can consume them packed yet. They are 95% of the
-    checkpoint's bytes, so that is also why a full model cannot boot on this
-    path alone.
+    Rank-3 entries -- the fused expert banks -- are packed too, and reach
+    :class:`~vllm.model_executor.layers.quantization.vaq_moe.VaqFusedMoEMethod`
+    whole. A bank cannot be sliced into experts by the ordinary weight loader
+    because it is one tensor, so the method takes the bank once and cuts it per
+    expert itself.
 
     Decoding here rather than in each layer is deliberate: the model's own
-    ``load_weights`` and every existing fp16 kernel keep working, so the format costs
-    nothing in the compute path. It also means a VAQ checkpoint cannot half-load: a
-    missing stream raises when the iterator is exhausted, before any layer has been
-    handed a partially decoded weight.
+    ``load_weights`` and every existing fp16 kernel keep working, so the format
+    costs nothing in the compute path. It also means a VAQ checkpoint cannot
+    half-load: a missing stream raises when the iterator is exhausted, before
+    any layer has been handed a partially decoded weight.
     """
     loaded = load_vaq_manifest(model_dir)
     if loaded is None:

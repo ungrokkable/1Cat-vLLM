@@ -1323,8 +1323,15 @@ def test_blob_rejects_a_corrupt_header():
         unpack_blob(truncated)
 
 
-def test_packed_tensor_names_selects_rank_two_only():
-    """Rank 3 is the fused expert bank, and nothing can consume it packed yet."""
+def test_packed_tensor_names_separates_the_two_ranks():
+    """Both ranks pack, but only rank 2 may claim a *linear*.
+
+    Rank 3 became packable when `VaqFusedMoEMethod` arrived, and the weights
+    iterator wants both ranks while the linear claim set must stay rank-2 only --
+    an expert bank's owner is `mlp.experts`, which is exactly the shape of owner
+    the merged-module rule matches on. Hence the `ranks` argument rather than one
+    set for everything.
+    """
     tensors = {
         "a.q_proj.weight": {"shape": [512, 2560], "container": "attn"},
         "b.experts.gate_up_proj.weight": {
@@ -1332,8 +1339,14 @@ def test_packed_tensor_names_selects_rank_two_only():
             "container": "expert",
         },
         "c.norm.weight": {"shape": [2560]},
+        "d.no_shape": {},
     }
-    assert packed_tensor_names(tensors) == {"a.q_proj.weight"}
+    assert packed_tensor_names(tensors, ranks=(2,)) == {"a.q_proj.weight"}
+    assert packed_tensor_names(tensors, ranks=(3,)) == {"b.experts.gate_up_proj.weight"}
+    assert packed_tensor_names(tensors) == {
+        "a.q_proj.weight",
+        "b.experts.gate_up_proj.weight",
+    }
 
 
 def test_iterator_packs_rank_two_and_the_numbers_do_not_move(monkeypatch):
@@ -1419,6 +1432,356 @@ def test_config_leaves_everything_else_unquantized():
     ]
     for layer, prefix in cases:
         assert config.get_quant_method(layer, prefix) is None, prefix
+
+
+# ---------------------------------------------------------------------------
+# VaqFusedMoEMethod: a fused expert block that stays packed
+# ---------------------------------------------------------------------------
+
+from vllm.model_executor.layers.fused_moe import FusedMoE  # noqa: E402
+from vllm.model_executor.layers.quantization.vaq_moe import (  # noqa: E402
+    VaqFusedMoEMethod,
+)
+
+
+def _moe_config():
+    """The fixture config, told it has a rank-3 bank at ``mlp.experts``.
+
+    The shipped fixture is two rank-2 tensors, so nothing in it can name an
+    expert block. Injecting the owner set is enough to exercise the claiming
+    rule, which is a set membership test on names and does not care whether the
+    bank's bytes exist.
+    """
+    config = _claiming_config()
+    config._moe_owners = {"mlp.experts"}
+    return config
+
+
+def _fake_moe() -> FusedMoE:
+    """A FusedMoE that exists only to be identified.
+
+    ``get_quant_method`` reads nothing off a fused block but its class and its
+    ``moe_config``, and a real one insists on a process group, a vllm config and
+    a router. ``moe_config`` is what the method is handed as ``self.moe``; no
+    test here calls the forward, so it stays None.
+    """
+    layer = object.__new__(FusedMoE)
+    layer.moe_config = None
+    return layer
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "model.language_model.layers.3.mlp.experts",
+        "model.layers.3.mlp.experts",
+        "mtp.layers.0.mlp.experts",
+    ],
+)
+def test_config_claims_a_fused_expert_block_by_its_owner(prefix):
+    """A ``FusedMoE`` is claimed by its own layer-relative name.
+
+    It has no checkpoint weight name to match -- ``gate_up_proj`` is one of two
+    banks behind it -- so the owner of the rank-3 entries is the only handle. The
+    three prefixes are the same module seen through the checkpoint's naming, the
+    model's remapped naming and MTP's second copy.
+    """
+    config = _moe_config()
+    got = config.get_quant_method(_fake_moe(), prefix)
+    assert isinstance(got, VaqFusedMoEMethod), prefix
+
+
+def test_config_does_not_let_an_expert_bank_claim_a_linear():
+    """The rank-3 owner set must not reach the linear branch.
+
+    ``mlp.experts`` is an owner just like ``self_attn``, so a single shared owner
+    set would let a merged linear under ``mlp`` be claimed by an expert bank it
+    has nothing to do with -- and the resulting load dies much later, with a blob
+    in a linear's weight loader.
+    """
+    config = _moe_config()
+    merged = object.__new__(MergedColumnParallelLinear)
+    assert config.get_quant_method(merged, "layers.2.mlp.experts") is None
+    assert (
+        config.get_quant_method(merged, "layers.2.mlp.experts.gate_up_proj") is None
+    )
+    # And a FusedMoE is not a LinearBase, so the linear names cannot claim it.
+    assert config.get_quant_method(_fake_moe(), "fixture.attn.in_proj_a") is None
+
+
+class _FakeMoELayer(torch.nn.Module):
+    """Enough of a FusedMoE to load into and to cut a bank against.
+
+    A real one needs a process group, a vllm config and a router. The method
+    reads the expert map, the global expert count, the activation, and the device
+    of a registered parameter, and nothing else. It has to be a real
+    ``torch.nn.Module`` rather than a bare shell because ``create_weights`` calls
+    ``register_parameter``, which refuses to run before ``Module.__init__``.
+    """
+
+    def __init__(self, global_ids: list[int], n_total: int | None = None) -> None:
+        super().__init__()
+        self.global_num_experts = n_total if n_total is not None else (
+            max(global_ids) + 1 if global_ids else 0
+        )
+        self.activation = SimpleNamespace(value="silu")
+        self.apply_router_weight_on_input = False
+        self.moe_config = SimpleNamespace(
+            hidden_dim=2560,
+            intermediate_size_per_partition=8,
+            is_act_and_mul=True,
+        )
+        self.expert_map = torch.full((self.global_num_experts,), -1, dtype=torch.int32)
+        for local, g in enumerate(global_ids):
+            self.expert_map[g] = local
+
+    def _map_global_expert_id_to_local_expert_id(self, expert_id: int) -> int:
+        return int(self.expert_map[expert_id])
+
+
+def _moe_method(experts: int) -> VaqFusedMoEMethod:
+    method = VaqFusedMoEMethod(_claiming_config(), None, "layers.0.mlp.experts")
+    method._num_local_experts = experts
+    return method
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+@pytest.mark.parametrize("experts", [2, 4])
+def test_a_fused_moe_bank_is_cut_into_its_local_experts(name, experts):
+    """Expert parallelism, checked where it is actually implemented.
+
+    ``_cut_bank`` is the only place a rank decides which experts it keeps, and a
+    mistake here is not a crash -- it is a rank computing with the wrong expert's
+    weights while every shape still lines up. So the check is bit-exact against
+    the uncut bank, and the expert map deliberately holds a *subset* with holes,
+    because that is what an EP rank's map looks like and it is the case where an
+    off-by-one in the global-to-local bookkeeping would land an expert's rows in
+    its neighbour's slot.
+    """
+    rec = MANIFEST["tensors"][name]
+    rows, cols = rec["shape"]
+    if rows % experts:
+        pytest.skip(f"{name} has {rows} rows, not divisible by {experts}")
+    cont = CONTAINERS[rec["container"]]
+    per = rows // experts
+    bank = VaqResident(name, _payload(name), cont, (experts, per, cols))
+
+    # Keep experts 0, 2, ... so half the map is -1.
+    keep = [e for e in range(experts) if e % 2 == 0]
+    layer = _FakeMoELayer(keep, experts)
+    method = _moe_method(len(keep))
+    blob = pack_blob(name, rec["container"], (experts, per, cols), _payload(name))
+
+    got, shape = method._cut_bank(layer, blob, "w13", torch.device("cpu"))
+    assert shape == (per, cols)
+    assert len(got) == len(keep)
+    for slot, g in enumerate(keep):
+        assert torch.equal(
+            got[slot].decode(torch.float16), bank.decode_rows(g * per, (g + 1) * per)
+        ), f"expert {g} landed in slot {slot} wrongly"
+        assert got[slot].resident_bytes() < bank.resident_bytes() // 2, (
+            "the rank kept more than its share of the bank"
+        )
+
+
+def test_a_fused_moe_loader_takes_blobs_and_refuses_dense_weights():
+    """The interception point, and the failure it has to produce.
+
+    A blob is 1-D, so ``FusedMoE.load_weights`` cannot tell it is a fused bank
+    (it tests ``dim() == 3``) and would hand it to the default loader as a
+    single-expert weight. Overriding ``param.weight_loader`` is what stops that,
+    and the counterpart -- a *dense* tensor arriving at a layer claimed as
+    packed -- has to name the layer rather than quietly write zeros.
+    """
+    config = _claiming_config()
+    method = VaqFusedMoEMethod(config, None, "layers.0.mlp.experts")
+    layer = _FakeMoELayer(list(range(4)))
+    method.create_weights(
+        layer,
+        num_experts=4,
+        hidden_size=2560,
+        intermediate_size_per_partition=8,
+        params_dtype=torch.float16,
+        weight_loader=lambda *a, **k: pytest.fail("the default loader ran"),
+    )
+
+    name = EXPERT
+    rec = MANIFEST["tensors"][name]
+    blob = pack_blob(name, rec["container"], (4, 16, 2560), _payload(name))
+    w13 = layer.w13_weight
+    # gate_up_proj arrives twice, as w1 then w3, with expert_id as the chunk index.
+    for shard, eid in [("w1", 0), ("w3", 1)]:
+        assert w13.weight_loader(
+            param=w13,
+            loaded_weight=blob,
+            weight_name="mlp.experts.w13_weight",
+            shard_id=shard,
+            expert_id=eid,
+            return_success=True,
+        )
+    w2 = layer.w2_weight
+    w2.weight_loader(
+        param=w2,
+        loaded_weight=blob,
+        weight_name="mlp.experts.w2_weight",
+        shard_id="w2",
+        expert_id=0,
+        return_success=True,
+    )
+    assert layer._vaq_banks["w13"] is blob
+    assert layer._vaq_banks["w2"] is blob
+
+    with pytest.raises(VaqError, match="layers.0.mlp.experts"):
+        w13.weight_loader(
+            param=w13,
+            loaded_weight=torch.zeros(4, 16, 2560, dtype=torch.float16),
+            weight_name="mlp.experts.w13_weight",
+            shard_id="w1",
+            expert_id=0,
+            return_success=True,
+        )
+    with pytest.raises(VaqError, match="shards w1/w3/w2"):
+        w13.weight_loader(
+            param=w13,
+            loaded_weight=blob,
+            weight_name="mlp.experts.w13_weight",
+            shard_id="w0",
+            expert_id=0,
+            return_success=True,
+        )
+
+
+def test_a_fused_moe_layer_refuses_a_half_loaded_block():
+    """A block that got one of its two banks must not run."""
+    config = _claiming_config()
+    method = VaqFusedMoEMethod(config, None, "layers.0.mlp.experts")
+    layer = _FakeMoELayer(list(range(4)))
+    method.create_weights(
+        layer,
+        num_experts=4,
+        hidden_size=2560,
+        intermediate_size_per_partition=8,
+        params_dtype=torch.float16,
+    )
+    name = EXPERT
+    blob = pack_blob(
+        name, MANIFEST["tensors"][name]["container"], (4, 16, 2560), _payload(name)
+    )
+    layer._vaq_banks["w13"] = blob
+    with pytest.raises(VaqError, match="w13"):
+        method.process_weights_after_loading(layer)
+
+
+def _routed_method(keep: list[int], n_experts: int):
+    """A cut bank plus the maps `apply` reads, without the shape gate.
+
+    ``process_weights_after_loading`` insists w13 is ``[E, 2I, H]`` and w2 is
+    ``[E, H, I]`` with both ``H`` and ``I`` multiples of ``S=64``, and the shipped
+    fixture is two rank-2 tensors of width 2560 -- it cannot express such a pair.
+    The routing logic does not care what the two banks' shapes mean, so the
+    residents are cut by the real code and wired up here.
+    """
+    rec = MANIFEST["tensors"][EXPERT]
+    cont = CONTAINERS[rec["container"]]
+    rows, cols = rec["shape"]
+    per = rows // n_experts
+    layer = _FakeMoELayer(keep, n_experts)
+    method = _moe_method(len(keep))
+    blob = pack_blob(EXPERT, rec["container"], (n_experts, per, cols), _payload(EXPERT))
+    method._w13, shape13 = method._cut_bank(
+        layer, blob, "w13", torch.device("cpu")
+    )
+    method._w2, shape2 = method._cut_bank(layer, blob, "w2", torch.device("cpu"))
+    method._shape13, method._shape2 = shape13, shape2
+    method._build_expert_maps(layer, len(keep), torch.device("cpu"))
+    bank = VaqResident(EXPERT, _payload(EXPERT), cont, (n_experts, per, cols))
+    return method, layer, bank, per, cols
+
+
+def test_a_fused_moe_step_decodes_and_renumbers_only_the_routed_experts(monkeypatch):
+    """The slot <-> expert pairing, which nothing downstream can detect.
+
+    ``apply`` builds a scratch buffer holding one row-slab per *routed* expert and
+    an ``expert_map`` that says which global expert lives in which slot. Get the
+    two out of step and every shape still matches, the kernel still runs, and the
+    model quietly multiplies each token by a different expert's weights. So the
+    check is against the uncut bank, expert by expert, and the map is compared
+    entry by entry -- including the -1s, because a missing -1 makes a rank compute
+    an expert it does not hold.
+
+    The expert map deliberately has holes and the routing deliberately names
+    experts this rank does not have, which is the ordinary case under expert
+    parallelism rather than an edge case.
+    """
+    from vllm.model_executor.layers.fused_moe import fused_moe as fmoe
+
+    keep, n_experts = [1, 3], 4
+    method, layer, bank, per, cols = _routed_method(keep, n_experts)
+
+    seen = {}
+
+    def fake_impl(*, hidden_states, w1, w2, topk_weights, topk_ids, activation,
+                  apply_router_weight_on_input, global_num_experts, expert_map):
+        seen.update(
+            w1=w1.clone(), w2=w2.clone(), emap=expert_map.clone(),
+            g=global_num_experts, act=activation,
+            ids=topk_ids.clone(), weights=topk_weights.clone(),
+        )
+        return torch.zeros_like(hidden_states)
+
+    monkeypatch.setattr(fmoe, "fused_experts_impl", fake_impl)
+
+    x = torch.zeros(2, cols, dtype=torch.float16)
+    topk_ids = torch.tensor([[1, 3, 0], [2, 3, 1]], dtype=torch.int64)
+    topk_weights = torch.rand(2, 3, dtype=torch.float32)
+    out = method.apply(
+        layer=layer, x=x, topk_weights=topk_weights, topk_ids=topk_ids,
+        shared_experts=None, shared_experts_input=None,
+    )
+    assert out.shape == x.shape
+
+    # Experts 1 and 3 are both routed to; they arrive in ascending local order.
+    assert seen["g"] == n_experts
+    assert seen["act"] == "silu"
+    assert seen["w1"].shape[0] == 2 and seen["w2"].shape[0] == 2
+    for slot, g in enumerate(keep):
+        want = bank.decode_rows(g * per, (g + 1) * per, torch.float16)
+        assert torch.equal(seen["w1"][slot], want), f"slot {slot} is not expert {g}"
+        assert torch.equal(seen["w2"][slot], want), f"slot {slot} is not expert {g}"
+
+    got = seen["emap"].tolist()
+    assert got == [
+        -1 if g not in keep else keep.index(g) for g in range(n_experts)
+    ], got
+    assert torch.equal(seen["ids"], topk_ids), "the router's ids were rewritten"
+    assert torch.equal(seen["weights"], topk_weights)
+
+
+def test_a_fused_moe_step_that_routes_here_nowhere_computes_nothing(monkeypatch):
+    """A step whose experts are all on another rank must not decode at all.
+
+    Under expert parallelism this is the common case for a small batch, and the
+    alternative -- an empty scratch buffer reaching the kernel -- is a crash or a
+    silent zero depending on the backend.
+    """
+    from vllm.model_executor.layers.fused_moe import fused_moe as fmoe
+
+    method, layer, _bank, _per, cols = _routed_method([1, 3], 4)
+
+    def boom(**kwargs):
+        raise AssertionError("the kernel ran for a step with no local experts")
+
+    monkeypatch.setattr(fmoe, "fused_experts_impl", boom)
+    x = torch.ones(2, cols, dtype=torch.float16)
+    out = method.apply(
+        layer=layer,
+        x=x,
+        topk_weights=torch.rand(2, 2, dtype=torch.float32),
+        topk_ids=torch.tensor([[0, 2], [2, 0]], dtype=torch.int64),
+        shared_experts=None,
+        shared_experts_input=None,
+    )
+    assert torch.equal(out, torch.zeros_like(x))
 
 
 # ---------------------------------------------------------------------------

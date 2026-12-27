@@ -1,0 +1,381 @@
+# SPDX-License-Identifier: Apache-6.0
+"""VAQ (Variable Adaptive Quantization) fused-expert support.
+
+A VAQ expert bank is one rank-3 tensor -- ``[512, 1280, 2560]`` for a Qwen-style
+``gate_up_proj`` -- holding every expert's weight as four packed bit streams. It
+is 95% of a real checkpoint's bytes, which is the entire reason this method
+exists: the rank-2 path in :mod:`.vaq` cannot express it, and decoding it densely
+costs 236 GB of host memory and 3.1 GB of VRAM per layer.
+
+Three decisions here are load-bearing.
+
+**The bank is cut per expert, once, at load.** :meth:`VaqResident.slice` returns
+a real resident for one expert's rows, so a rank keeps the experts it owns and
+forgets the rest. Cutting at load rather than per forward is what makes the
+forward cheap; cutting per expert rather than keeping the bank is what makes
+expert parallelism possible at all. Concatenating packed streams into one buffer
+is not an option -- the scale stream is ``Q`` bits per block of ``S`` items, so
+neighbours' scale bits straddle the join.
+
+**Nothing dense survives the load.** ``w13_weight`` and ``w2_weight`` are
+zero-element placeholders and the real weights live on the method.
+``process_weights_after_loading`` runs once for the whole model, so a method that
+materialised its weights there would hold all 49 MoE layers dense simultaneously
+-- which is the memory the format exists to save.
+
+**Only the experts a step actually routes to are decoded.** ``apply`` reads the
+active set out of ``topk_ids``, decodes those experts into scratch sized by the
+active set, and hands the ordinary Triton path a renumbered ``expert_map``. The
+two emulation methods this could have been copied from
+(``nvfp4_emulation_moe``, ``ocp_mx_emulation_moe``) dequantize the *whole* bank
+every forward, which for VAQ is 3.1 GB per layer per step: the right shape, the
+wrong strategy.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING, Any
+
+import torch
+
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
+    FusedMoEQuantConfig,
+)
+from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
+    FusedMoEMethodBase,
+)
+from vllm.model_executor.layers.vaq import (
+    SIDECAR_NAME,
+    VaqError,
+    is_vaq_blob,
+    unpack_blob,
+)
+from vllm.model_executor.layers.vaq_resident import VaqResident
+from vllm.model_executor.utils import set_weight_attrs
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.quantization.vaq import VaqConfig
+
+logger = logging.getLogger(__name__)
+
+# Which bank a shard id belongs to. ``w1`` and ``w3`` are halves of one tensor.
+_GATE_UP_SHARDS = frozenset({"w1", "w3"})
+_DOWN_SHARDS = frozenset({"w2"})
+
+
+class VaqFusedMoEMethod(FusedMoEMethodBase):
+    """A ``FusedMoE`` whose expert banks stay compressed in VRAM."""
+
+    def __init__(self, config: "VaqConfig", moe: FusedMoEConfig, prefix: str) -> None:
+        super().__init__(moe)
+        self.quant_config = config
+        self.prefix = prefix
+        # Indexed by *local* expert id; filled by process_weights_after_loading.
+        self._w13: list[VaqResident] = []
+        self._w2: list[VaqResident] = []
+        self._local_to_global: torch.Tensor | None = None
+        self._global_to_local: torch.Tensor | None = None
+        self._shape13: tuple[int, int] = (0, 0)
+        self._shape2: tuple[int, int] = (0, 0)
+        self._num_local_experts = 0
+
+    # ------------------------------------------------------------------
+    # construction
+    # ------------------------------------------------------------------
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        """Register the two banks as empty placeholders with our own loader.
+
+        The names have to be ``w13_weight`` and ``w2_weight``: that is what
+        ``FusedMoE``'s expert mapping resolves ``experts.gate_up_proj`` and
+        ``experts.down_proj`` to, and that mapping runs before any quant code sees
+        a tensor. The shapes do not, because nothing reads them -- see the module
+        docstring for why the real weights cannot live in a parameter.
+        """
+        self._num_local_experts = int(num_experts)
+        layer._vaq_out_dtype = params_dtype
+        layer._vaq_banks: dict[str, torch.Tensor] = {}
+
+        keep = {k: v for k, v in extra_weight_attrs.items() if k != "weight_loader"}
+        for pname in ("w13_weight", "w2_weight"):
+            param = torch.nn.Parameter(
+                torch.empty(0, dtype=torch.uint8), requires_grad=False
+            )
+            layer.register_parameter(pname, param)
+            set_weight_attrs(param, keep)
+            # Setting the attribute rather than registering a v2 loader, because
+            # `FusedMoE.load_weights` reads `getattr(param, "weight_loader",
+            # self.weight_loader)` -- a parameter attribute wins outright.
+            param.weight_loader = self._make_weight_loader(layer)  # type: ignore[attr-defined]
+
+    def _make_weight_loader(self, layer: torch.nn.Module) -> Any:
+        """Take a bank off the stream instead of writing into a parameter.
+
+        ``FusedMoE.load_weights`` identifies a fused bank by ``dim() == 3``, which
+        a packed blob is not -- a blob is deliberately 1-D so the ordinary weight
+        loader can carry it. Left with the default loader a blob would be
+        ``unsqueeze(0)``d and consumed as expert 0 of a one-expert model, silently
+        leaving 511 experts uninitialised.
+
+        The gate/up mapping calls this twice with the *same* blob, once as shard
+        ``w1`` and once as shard ``w3``, with ``expert_id`` repurposed as the index
+        into ``chunk(2, dim=1)``. That split runs along the bank's row axis, which
+        is the axis VAQ slices exactly, so the stored bank already *is* the
+        ``[gate; up]`` layout the kernel wants: the second call is redundant
+        rather than something to reconcile.
+        """
+
+        def weight_loader(
+            param: torch.nn.Parameter,
+            loaded_weight: torch.Tensor,
+            weight_name: str = "",
+            shard_id: Any = None,
+            expert_id: int = 0,
+            return_success: bool = False,
+        ) -> Any:
+            del param, expert_id
+            if not is_vaq_blob(loaded_weight):
+                raise VaqError(
+                    f"{self.prefix}: claimed as a packed VAQ expert block but the "
+                    f"checkpoint offered a dense {tuple(loaded_weight.shape)} "
+                    f"tensor for {weight_name!r} (shard {shard_id!r}). The claim is "
+                    f"made on this layer's layer-relative name matching the owner "
+                    f"of a rank-3 entry in {SIDECAR_NAME}; either that is matching "
+                    f"something it should not, or the checkpoint is not packed."
+                )
+            if shard_id in _GATE_UP_SHARDS:
+                key = "w13"
+            elif shard_id in _DOWN_SHARDS:
+                key = "w2"
+            else:
+                raise VaqError(
+                    f"{self.prefix}: VAQ expert banks arrive as shards w1/w3/w2, "
+                    f"not {shard_id!r}"
+                )
+            prev = layer._vaq_banks.get(key)
+            if prev is not None and prev is not loaded_weight:
+                raise VaqError(
+                    f"{self.prefix}: two different packed banks arrived for {key}; "
+                    f"a fused expert block is one tensor"
+                )
+            layer._vaq_banks[key] = loaded_weight
+            return True if return_success else None
+
+        return weight_loader
+
+    # ------------------------------------------------------------------
+    # post-load
+    # ------------------------------------------------------------------
+
+    def _cut_bank(
+        self,
+        layer: torch.nn.Module,
+        blob: torch.Tensor,
+        key: str,
+        device: torch.device,
+    ) -> tuple[list[VaqResident], tuple[int, int]]:
+        """Slice a packed bank into one resident per expert this rank owns.
+
+        The parent resident exists to derive the row offset table once. Slicing
+        without it re-derives over all ``experts * rows`` rows per expert, which on
+        a real bank is 7.6 s x 128 experts x 49 layers -- most of a fourteen-hour
+        load, for the same table every time.
+        """
+        name, container_name, shape, payload = unpack_blob(blob)
+        container = self.quant_config.containers.get(container_name)
+        if container is None:
+            raise VaqError(
+                f"{name}: blob names container {container_name!r}, which "
+                f"{SIDECAR_NAME} does not define"
+            )
+        if len(shape) != 3:
+            raise VaqError(
+                f"{name}: an expert bank is rank 3 [experts, rows, cols], got "
+                f"{'x'.join(map(str, shape))}"
+            )
+        n_experts, rows_per, cols = (int(d) for d in shape)
+
+        bank = VaqResident(f"{self.prefix}[{key}]", payload, container, shape)
+        out: list[VaqResident | None] = [None] * self._num_local_experts
+        for g in range(n_experts):
+            local = layer._map_global_expert_id_to_local_expert_id(g)
+            if local < 0:
+                continue
+            sub = bank.slice(g * rows_per, (g + 1) * rows_per)
+            out[local] = VaqResident(
+                f"{self.prefix}[{key}.e{g}]",
+                sub.payload.to(device),
+                container,
+                (rows_per, cols),
+            )
+
+        missing = [i for i, r in enumerate(out) if r is None]
+        if missing:
+            raise VaqError(
+                f"{self.prefix}: {len(missing)} of {self._num_local_experts} local "
+                f"experts got no rows from {name}, which has {n_experts} experts; "
+                f"the expert map and the checkpoint disagree about the layout"
+            )
+        return [r for r in out if r is not None], (rows_per, cols)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        banks: dict[str, torch.Tensor] | None = getattr(layer, "_vaq_banks", None)
+        if not banks or set(banks) != {"w13", "w2"}:
+            raise VaqError(
+                f"{self.prefix}: claimed as a packed VAQ expert block but "
+                f"{sorted(banks or {})} reached it. Either the model renamed the "
+                f"banks away from the manifest, or {SIDECAR_NAME} lists a bank "
+                f"this build of the model does not create."
+            )
+        device = layer.w13_weight.device
+        self._w13, shape13 = self._cut_bank(layer, banks["w13"], "w13", device)
+        self._w2, shape2 = self._cut_bank(layer, banks["w2"], "w2", device)
+
+        hidden = self.moe.hidden_dim
+        inter = self.moe.intermediate_size_per_partition
+        want13 = (2 * inter if self.moe.is_act_and_mul else inter, hidden)
+        want2 = (hidden, inter)
+        if shape13 != want13 or shape2 != want2:
+            raise VaqError(
+                f"{self.prefix}: the checkpoint's banks are "
+                f"{'x'.join(map(str, (len(self._w13), *shape13)))} and "
+                f"{'x'.join(map(str, (len(self._w2), *shape2)))}, but this layer "
+                f"expects {'x'.join(map(str, (len(self._w13), *want13)))} and "
+                f"{'x'.join(map(str, (len(self._w2), *want2)))}. A fused gate/up "
+                f"bank has to be [gate; up] along its row axis."
+            )
+        self._shape13, self._shape2 = shape13, shape2
+
+        self._build_expert_maps(layer, len(self._w13), device)
+        layer._vaq_banks = {}
+
+        logger.info(
+            "VAQ %s: %d experts packed, %.2f GiB resident "
+            "(%dx%s / %dx%s)",
+            self.prefix,
+            len(self._w13),
+            sum(r.resident_bytes() for r in self._w13 + self._w2) / 2**30,
+            len(self._w13),
+            "x".join(map(str, shape13)),
+            len(self._w2),
+            "x".join(map(str, shape2)),
+        )
+
+    def _build_expert_maps(
+        self, layer: torch.nn.Module, n_local: int, device: torch.device
+    ) -> None:
+        """Invert ``layer.expert_map`` so the forward can renumber experts.
+
+        ``expert_map`` is global -> local with -1 where the expert is not on this
+        rank. ``apply`` needs the other direction, to place an active expert in a
+        scratch slot, and reading the map once here keeps the forward free of any
+        scan over 512 entries.
+        """
+        emap = getattr(layer, "expert_map", None)
+        if emap is None:
+            self._global_to_local = None
+            self._local_to_global = torch.arange(
+                n_local, dtype=torch.int64, device=device
+            )
+            return
+        g2l = emap.to(device=device, dtype=torch.int64)
+        l2g = torch.full((n_local,), -1, dtype=torch.int64, device=device)
+        present = g2l >= 0
+        l2g[g2l[present]] = torch.nonzero(present, as_tuple=False).flatten()
+        if bool((l2g < 0).any()):
+            raise VaqError(
+                f"{self.prefix}: the expert map leaves "
+                f"{int((l2g < 0).sum())} of {n_local} local experts with no global "
+                f"expert behind them"
+            )
+        self._global_to_local = g2l
+        self._local_to_global = l2g
+
+    # ------------------------------------------------------------------
+    # compute
+    # ------------------------------------------------------------------
+
+    def get_fused_moe_quant_config(
+        self, layer: torch.nn.Module
+    ) -> FusedMoEQuantConfig | None:
+        # Nothing downstream can consume a VAQ weight scale, and a config claiming
+        # unquantised fp16 would invite a backend to read the empty placeholder
+        # parameters and compute zeros.
+        return None
+
+    def maybe_make_prepare_finalize(self, routing_tables: Any = None) -> None:
+        # Returning a prepare/finalize would have the layer replace this method
+        # with FusedMoEModularMethod, which knows nothing about packed banks.
+        return None
+
+    def apply(
+        self,
+        layer: "RoutedExperts",
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_experts: Any,
+        shared_experts_input: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Decode the routed experts into scratch and run the ordinary kernel.
+
+        The scratch is sized by the *active* set rather than the local one, and the
+        ``expert_map`` handed to ``fused_experts_impl`` is rebuilt to match: global
+        id -> scratch slot, -1 everywhere else. That kernel takes its expert count
+        from ``w1.size(0)`` and drops every (token, expert) pair the map sends to
+        -1, so a rank neither decodes nor computes for experts it was not routed
+        to. At ``--max-num-seqs 1`` with four speculative tokens that is a handful
+        of experts out of 128, which is the whole difference between this and
+        dequantizing the bank.
+        """
+        from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts_impl
+
+        if not self._w13:
+            raise VaqError(
+                f"{self.prefix}: forward before the expert banks were cut"
+            )
+        del shared_experts, shared_experts_input
+
+        ids = topk_ids.reshape(-1).to(torch.int64)
+        local = ids if self._global_to_local is None else self._global_to_local[ids]
+        active = torch.unique(local[local >= 0])
+        n = int(active.numel())
+        if n == 0:
+            return torch.zeros_like(x)
+
+        n13, k13 = self._shape13
+        n2, k2 = self._shape2
+        w1 = torch.empty((n, n13, k13), device=x.device, dtype=x.dtype)
+        w2 = torch.empty((n, n2, k2), device=x.device, dtype=x.dtype)
+        for slot, expert in enumerate(active.tolist()):
+            w1[slot].copy_(self._w13[expert].decode(x.dtype))
+            w2[slot].copy_(self._w2[expert].decode(x.dtype))
+
+        g = int(layer.global_num_experts)
+        emap = torch.full((g,), -1, dtype=torch.int32, device=x.device)
+        emap[self._local_to_global[active]] = torch.arange(
+            n, dtype=torch.int32, device=x.device
+        )
+
+        return fused_experts_impl(
+            hidden_states=x,
+            w1=w1,
+            w2=w2,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=layer.activation.value,
+            apply_router_weight_on_input=layer.apply_router_weight_on_input,
+            global_num_experts=g,
+            expert_map=emap,
+        )

@@ -328,6 +328,16 @@ class VaqResident:
             f"{self.compression():.2f}x vs fp16)"
         )
 
+    @property
+    def payload(self) -> VaqPayload:
+        """The four streams, as the payload this resident was built from.
+
+        Reconstructed rather than stored: the resident already holds exactly these
+        tensors, so this is four references, and keeping it a property means there
+        is no second copy of the streams to fall out of step with the first.
+        """
+        return VaqPayload(self.codes, self.index, self.scale, self.meta)
+
     # -- sub-ranges ------------------------------------------------------------
 
     def slice(self, r0: int, r1: int) -> "VaqResident":
@@ -353,7 +363,7 @@ class VaqResident:
         and code streams agree.
         """
         sub = slice_packed(
-            VaqPayload(self.codes, self.index, self.scale, self.meta),
+            self.payload,
             self.spec,
             self.m,
             self.k,
