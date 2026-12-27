@@ -941,11 +941,11 @@ _NO_IMAGE = "no kernel image is available for execution on the device"
 def test_a_whole_tensor_kernel_that_cannot_launch_falls_back(monkeypatch):
     """Registered is not the same as runnable.
 
-    An extension built for one architecture raises at *launch* on another, which
-    on a mixed-architecture tensor-parallel box is the ordinary case for the
-    ranks that are not sm_70 -- not an anomaly. Letting that propagate would
-    abort a boot that has a correct reference decoder two lines away, so a launch
-    failure retires the kernel exactly as a disagreement does.
+    An extension built for one architecture raises at *launch* on another, and
+    the shipped `_C` carries sm_70 cubins and nothing else. Every card in this
+    box is sm_70, so the branch should never fire in production; it is tested
+    anyway because the alternative to catching it is a boot that dies at the
+    first decode while a correct reference decoder sits two lines away.
     """
     name = sorted(MANIFEST["tensors"])[0]
     rec = MANIFEST["tensors"][name]

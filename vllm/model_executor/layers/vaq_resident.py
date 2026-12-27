@@ -435,11 +435,11 @@ class VaqResident:
 
         The first range a process decodes is decoded by both paths and compared,
         and any disagreement retires the kernel for the rest of the process. A
-        kernel that cannot launch at all retires the same way: the op being
-        registered only proves the build has it, and sm_70 SASS raises at launch
-        on any other architecture. Packed residency puts this code on the path
-        that produces the numbers a model is computed from, so it fails closed --
-        the same bargain ``vaq._cuda_decode`` strikes for the whole-tensor kernel.
+        kernel that cannot launch at all retires the same way -- the op being
+        registered only proves the build has it. Packed residency puts this code
+        on the path that produces the numbers a model is computed from, so it
+        fails closed -- the same bargain ``vaq._cuda_decode`` strikes for the
+        whole-tensor kernel.
         """
         global _DEVICE_DECODE_OK, _DEVICE_DECODE_CHECKED
 
@@ -456,11 +456,11 @@ class VaqResident:
             try:
                 out = self._rows_kernel(decode_rows_op, r0, r1)
             except Exception as exc:
-                # The op being registered says the build has the kernel; it says
-                # nothing about whether this card can execute it. A build that
-                # carries only sm_70 SASS fails at launch on anything else, which
-                # on a mixed-architecture tensor-parallel box is the ordinary
-                # case for the non-sm_70 ranks. Retire it like a disagreement.
+                # The op being registered says the build has the kernel, not that
+                # this card can execute it -- the shipped _C carries sm_70 cubins
+                # and nothing else. Every card here is sm_70, so this should never
+                # fire; when it does, the alternative is a fatal crash on the
+                # first decode a packed weight is asked for.
                 _DEVICE_DECODE_OK = False
                 logger.warning(
                     "VAQ: the sm70 row decode cannot run on %s (%s: %s); using "
@@ -686,8 +686,8 @@ class VaqResident:
             try:
                 out = _run()
             except Exception as exc:
-                # Registered is not the same as runnable: sm_70 SASS raises at
-                # launch on any other architecture. See decode_rows_on_device.
+                # The same bargain as decode_rows_on_device: a kernel that cannot
+                # launch retires itself rather than aborting the run.
                 _DEVICE_GEMV_OK = False
                 logger.warning(
                     "VAQ: the sm70 GEMV cannot run on %s (%s: %s); using decode "

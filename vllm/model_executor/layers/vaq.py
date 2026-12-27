@@ -736,11 +736,12 @@ def _cuda_decode(
         try:
             out = _run()
         except Exception as exc:
-            # Registration says the op exists; it does not say this card can run
-            # it. A build that carries only sm_70 SASS raises "no kernel image is
-            # available" the moment it is launched, which on a mixed-architecture
-            # tensor-parallel box is the normal case for the non-sm_70 ranks, not
-            # an anomaly. Retire the kernel exactly as a disagreement does.
+            # Registration says the build has the op, not that this card can
+            # execute it -- the shipped _C carries sm_70 cubins and nothing else.
+            # Every card here is sm_70, so this should never fire. It exists
+            # because the alternative is a fatal crash on the first decode, in a
+            # module whose policy everywhere else is to retire a kernel it cannot
+            # run and keep computing.
             logger.warning(
                 "VAQ: the sm70 decode kernel cannot run on %s (%s: %s); using "
                 "the reference decoder for the rest of this process",
