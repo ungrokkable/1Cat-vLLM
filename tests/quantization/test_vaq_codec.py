@@ -935,6 +935,72 @@ def test_row_op_support_is_reported_not_assumed():
     assert has_vaq_row_ops() is (vaq_mod._resolve_row_ops() is not None)
 
 
+_NO_IMAGE = "no kernel image is available for execution on the device"
+
+
+def test_a_whole_tensor_kernel_that_cannot_launch_falls_back(monkeypatch):
+    """Registered is not the same as runnable.
+
+    An extension built for one architecture raises at *launch* on another, which
+    on a mixed-architecture tensor-parallel box is the ordinary case for the
+    ranks that are not sm_70 -- not an anomaly. Letting that propagate would
+    abort a boot that has a correct reference decoder two lines away, so a launch
+    failure retires the kernel exactly as a disagreement does.
+    """
+    name = sorted(MANIFEST["tensors"])[0]
+    rec = MANIFEST["tensors"][name]
+    cont = CONTAINERS[rec["container"]]
+    shape = tuple(rec["shape"])
+    want = dequant(_payload(name), cont, shape, out_dtype=torch.float16)
+
+    def raiser(*a, **kw):
+        raise RuntimeError(_NO_IMAGE)
+
+    monkeypatch.setattr(vaq_mod, "_CUDA_DECODE_RESOLVED", True)
+    monkeypatch.setattr(vaq_mod, "_CUDA_DECODE_OP", raiser)
+    monkeypatch.setattr(vaq_mod, "_CUDA_DECODE_CHECKED", False)
+
+    got = vaq_mod._cuda_decode(_payload(name), cont, shape, torch.float16)
+    assert got is not None, "a launch failure must still return the reference"
+    assert torch.equal(got, want)
+    assert vaq_mod._CUDA_DECODE_OP is None, (
+        "a kernel that could not launch stayed in service"
+    )
+
+
+@pytest.mark.skipif(not _HAS_CUDA, reason="needs a CUDA device")
+def test_a_row_kernel_that_cannot_launch_falls_back(monkeypatch):
+    """The same bargain on the packed-resident path.
+
+    Asserted against the reference decode rather than just a None, because the
+    point of retiring the kernel is that the model still gets correct numbers.
+    """
+    name = sorted(MANIFEST["tensors"])[0]
+    res = _resident_on(name, torch.device("cuda"))
+    rows = min(8, res.m)
+
+    def raiser(*a, **kw):
+        raise RuntimeError(_NO_IMAGE)
+
+    monkeypatch.setattr(vres_mod, "_resolve_row_ops", lambda: (raiser, raiser))
+    monkeypatch.setattr(vres_mod, "_DEVICE_DECODE_CHECKED", False)
+    monkeypatch.setattr(vres_mod, "_DEVICE_DECODE_OK", True)
+
+    assert res.decode_rows_on_device(0, rows) is None
+    assert vres_mod._DEVICE_DECODE_CHECKED, "the launch was never attempted"
+    assert not vres_mod._DEVICE_DECODE_OK, (
+        "a kernel that could not launch stayed in service"
+    )
+
+    ref = dequant(
+        _payload(name),
+        CONTAINERS[MANIFEST["tensors"][name]["container"]],
+        tuple(MANIFEST["tensors"][name]["shape"]),
+        out_dtype=torch.float16,
+    ).to("cuda")
+    assert torch.equal(res.decode_rows(0, rows, torch.float16), ref[:rows])
+
+
 @pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
 def test_resident_still_decodes_when_the_kernel_is_absent(name):
     """The degraded path, exercised unconditionally.

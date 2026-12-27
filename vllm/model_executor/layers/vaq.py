@@ -700,7 +700,8 @@ def _cuda_decode(
     by :func:`dequant` -- and the two are compared. Any disagreement at all drops
     the kernel for the rest of the process. That costs one extra decode and buys
     the guarantee that a kernel which drifts from the reference can never quietly
-    change a model's weights.
+    change a model's weights. A kernel that cannot launch on this card at all is
+    dropped the same way; see the comment at the call.
     """
     global _CUDA_DECODE_CHECKED, _CUDA_DECODE_OP
     if out_dtype != torch.float16:
@@ -710,25 +711,45 @@ def _cuda_decode(
         return None
     spec = container.spec
     device = payload.codes.device
-    out = op(
-        payload.codes,
-        payload.index,
-        payload.scale,
-        container.level_table(device, torch.float32),
-        container.level_offsets(device).to(torch.int32),
-        container.width_table(device).to(torch.int32),
-        float(payload.base),
-        int(payload.family),
-        int(spec.S),
-        int(spec.N),
-        int(spec.idx),
-        int(spec.Q),
-        int(shape[0]),
-        int(shape[1]),
-    )
+
+    def _run() -> torch.Tensor:
+        return op(
+            payload.codes,
+            payload.index,
+            payload.scale,
+            container.level_table(device, torch.float32),
+            container.level_offsets(device).to(torch.int32),
+            container.width_table(device).to(torch.int32),
+            float(payload.base),
+            int(payload.family),
+            int(spec.S),
+            int(spec.N),
+            int(spec.idx),
+            int(spec.Q),
+            int(shape[0]),
+            int(shape[1]),
+        )
+
     if not _CUDA_DECODE_CHECKED:
         _CUDA_DECODE_CHECKED = True
         ref = dequant(payload, container, shape, out_dtype)
+        try:
+            out = _run()
+        except Exception as exc:
+            # Registration says the op exists; it does not say this card can run
+            # it. A build that carries only sm_70 SASS raises "no kernel image is
+            # available" the moment it is launched, which on a mixed-architecture
+            # tensor-parallel box is the normal case for the non-sm_70 ranks, not
+            # an anomaly. Retire the kernel exactly as a disagreement does.
+            logger.warning(
+                "VAQ: the sm70 decode kernel cannot run on %s (%s: %s); using "
+                "the reference decoder for the rest of this process",
+                device,
+                type(exc).__name__,
+                exc,
+            )
+            _CUDA_DECODE_OP = None
+            return ref
         if bool((out != ref).any()):
             logger.warning(
                 "VAQ: the sm70 decode kernel disagrees with the reference decoder "
@@ -740,6 +761,8 @@ def _cuda_decode(
             _CUDA_DECODE_OP = None
             return ref
         logger.info("VAQ: sm70 decode kernel matches the reference decoder")
+    else:
+        out = _run()
     return out
 
 

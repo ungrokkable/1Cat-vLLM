@@ -434,10 +434,12 @@ class VaqResident:
         """Row-range decode through the sm_70 kernels, or None to use torch.
 
         The first range a process decodes is decoded by both paths and compared,
-        and any disagreement retires the kernel for the rest of the process.
-        Packed residency puts this code on the path that produces the numbers a
-        model is computed from, so it fails closed -- the same bargain
-        ``vaq._cuda_decode`` strikes for the whole-tensor kernel.
+        and any disagreement retires the kernel for the rest of the process. A
+        kernel that cannot launch at all retires the same way: the op being
+        registered only proves the build has it, and sm_70 SASS raises at launch
+        on any other architecture. Packed residency puts this code on the path
+        that produces the numbers a model is computed from, so it fails closed --
+        the same bargain ``vaq._cuda_decode`` strikes for the whole-tensor kernel.
         """
         global _DEVICE_DECODE_OK, _DEVICE_DECODE_CHECKED
 
@@ -447,9 +449,48 @@ class VaqResident:
         if not self.codes.is_cuda or self.codes.device.type != "cuda":
             return None
         decode_rows_op, _ = ops
+
+        if not _DEVICE_DECODE_CHECKED:
+            _DEVICE_DECODE_CHECKED = True
+            ref = self._decode_rows_torch(r0, r1, torch.float16)
+            try:
+                out = self._rows_kernel(decode_rows_op, r0, r1)
+            except Exception as exc:
+                # The op being registered says the build has the kernel; it says
+                # nothing about whether this card can execute it. A build that
+                # carries only sm_70 SASS fails at launch on anything else, which
+                # on a mixed-architecture tensor-parallel box is the ordinary
+                # case for the non-sm_70 ranks. Retire it like a disagreement.
+                _DEVICE_DECODE_OK = False
+                logger.warning(
+                    "VAQ: the sm70 row decode cannot run on %s (%s: %s); using "
+                    "the torch decoder for the rest of this process",
+                    self.codes.device,
+                    type(exc).__name__,
+                    exc,
+                )
+                return None
+            if not bool(torch.equal(out, ref)):
+                n = int((out != ref).sum())
+                logger.warning(
+                    "VAQ: the sm70 row decode disagrees with the reference on "
+                    "%d/%d entries of %s; using the torch decoder for the rest "
+                    "of this process",
+                    n,
+                    out.numel(),
+                    self.name,
+                )
+                _DEVICE_DECODE_OK = False
+                return None
+            logger.info("VAQ: sm70 row decode matches the reference decoder")
+            return out
+        return self._rows_kernel(decode_rows_op, r0, r1)
+
+    def _rows_kernel(self, decode_rows_op: Any, r0: int, r1: int) -> torch.Tensor:
+        """The row-range kernel itself, with this resident's streams and tables."""
         spec = self.spec
         codes, index, scale = self._device_streams()
-        out = decode_rows_op(
+        return decode_rows_op(
             codes,
             index,
             scale,
@@ -469,23 +510,6 @@ class VaqResident:
             r0,
             r1 - r0,
         )
-        if not _DEVICE_DECODE_CHECKED:
-            _DEVICE_DECODE_CHECKED = True
-            ref = self._decode_rows_torch(r0, r1, torch.float16)
-            if not bool(torch.equal(out, ref)):
-                n = int((out != ref).sum())
-                logger.warning(
-                    "VAQ: the sm70 row decode disagrees with the reference on "
-                    "%d/%d entries of %s; using the torch decoder for the rest "
-                    "of this process",
-                    n,
-                    out.numel(),
-                    self.name,
-                )
-                _DEVICE_DECODE_OK = False
-                return None
-            logger.info("VAQ: sm70 row decode matches the reference decoder")
-        return out
 
     def decode_rows(
         self,
@@ -634,29 +658,45 @@ class VaqResident:
 
         spec = self.spec
         codes, index, scale = self._device_streams()
-        out = gemv_op(
-            codes,
-            index,
-            scale,
-            *self._device_tables(),
-            act,
-            self._total_code_bits,
-            self.m,
-            self.k,
-            spec.N,
-            spec.S,
-            spec.K,
-            spec.idx,
-            spec.Q,
-            0,
-            self.m,
-        )
+
+        def _run() -> torch.Tensor:
+            return gemv_op(
+                codes,
+                index,
+                scale,
+                *self._device_tables(),
+                act,
+                self._total_code_bits,
+                self.m,
+                self.k,
+                spec.N,
+                spec.S,
+                spec.K,
+                spec.idx,
+                spec.Q,
+                0,
+                self.m,
+            )
 
         if not _DEVICE_GEMV_CHECKED:
             _DEVICE_GEMV_CHECKED = True
             ref = self.decode_rows(0, self.m, torch.float16).to(torch.float32)
             ref = act.to(torch.float32) @ ref.T
             scale_out = ref.abs().amax().clamp_(min=1.0)
+            try:
+                out = _run()
+            except Exception as exc:
+                # Registered is not the same as runnable: sm_70 SASS raises at
+                # launch on any other architecture. See decode_rows_on_device.
+                _DEVICE_GEMV_OK = False
+                logger.warning(
+                    "VAQ: the sm70 GEMV cannot run on %s (%s: %s); using decode "
+                    "+ GEMM for the rest of this process",
+                    self.codes.device,
+                    type(exc).__name__,
+                    exc,
+                )
+                return None
             err = (out - ref).abs().amax()
             if not bool(torch.isfinite(out).all()) or float(err) > 2e-2 * float(scale_out):
                 logger.warning(
@@ -670,5 +710,7 @@ class VaqResident:
                 _DEVICE_GEMV_OK = False
                 return None
             logger.info("VAQ: sm70 GEMV matches a dense matmul on %s", self.name)
+        else:
+            out = _run()
 
         return out[:m_tokens] if pad != m_tokens else out
