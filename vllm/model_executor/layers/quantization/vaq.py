@@ -39,6 +39,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -81,6 +82,15 @@ DENSE_TILE_ROWS = 512
 # only part worth comparing.
 _LAYER_SCOPE = re.compile(r"^.*\blayers\.\d+\.")
 
+# Weights outside any layer -- the top-level hyper-connection mixer -- have no
+# layer index to anchor on, so the model root is all that separates the two
+# spellings of the same weight. The checkpoint says ``model.language_model.``,
+# the model's own ``hf_to_vllm_mapper`` rewrites that to
+# ``language_model.model.``, and the prefix a layer is actually constructed
+# with is the rewritten one. Either spelling has to compare equal to the other,
+# and neither is the interesting part of the name.
+_MODEL_ROOT = re.compile(r"^(?:model\.|language_model\.)+")
+
 
 def _layer_relative(name: str) -> str:
     """``layers.<N>.`` and everything before it, removed."""
@@ -90,6 +100,7 @@ def _layer_relative(name: str) -> str:
 def _weight_rel(name: str) -> str:
     """A checkpoint weight name, layer-relative and without the ``.weight``."""
     rel = _layer_relative(name)
+    rel = _MODEL_ROOT.sub("", rel, count=1)
     return rel[: -len(".weight")] if rel.endswith(".weight") else rel
 
 
@@ -285,8 +296,17 @@ class VaqConfig(QuantizationConfig):
         owners of the rank-3 banks, which is ``mlp.experts`` for a Qwen-style
         block. It is tested before the linear branch because ``FusedMoE`` is not a
         ``LinearBase``, and the two claim sets are disjoint by rank.
+
+        An unclaimed *linear* still has to be given a method: :class:`LinearBase`
+        raises rather than defaulting when a quant config declines it, so
+        declining has to be an explicit unquantized method, and no linear is ever
+        handed ``None``. ``FusedMoE`` and every other layer type do fall back on
+        their own, so ``None`` is right for them -- returning a method for a
+        non-linear would claim layers this format has nothing to say about.
         """
         if not self.packed:
+            if isinstance(layer, LinearBase):
+                return UnquantizedLinearMethod()
             return None
         rel = _weight_rel(prefix)
         if self._moe_owners and rel in self._moe_owners:
@@ -297,6 +317,8 @@ class VaqConfig(QuantizationConfig):
 
             if isinstance(layer, FusedMoE):
                 return VaqFusedMoEMethod(self, layer.moe_config, prefix)
+            if isinstance(layer, LinearBase):
+                return UnquantizedLinearMethod()
             return None
         if not isinstance(layer, LinearBase):
             return None
@@ -306,7 +328,7 @@ class VaqConfig(QuantizationConfig):
             owner = rel.rpartition(".")[0]
             if owner in self._packed_owners:
                 return VaqLinearMethod(self, prefix)
-        return None
+        return UnquantizedLinearMethod()
 
     # ------------------------------------------------------------------
     # Misc

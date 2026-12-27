@@ -28,6 +28,7 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization import (
     QUANTIZATION_METHODS,
@@ -1424,14 +1425,66 @@ def test_config_leaves_everything_else_unquantized():
         # Right leaf, wrong module: shape-only matching would claim this, and
         # the router gate really is the same shape as k_proj in this model.
         (plain, "layers.2.mlp.gate"),
-        # Not a linear at all.
-        (torch.nn.LayerNorm(4), "fixture.attn.in_proj_a"),
-        (SimpleNamespace(), "fixture.attn.in_proj_a"),
         # A merged module whose owner has no packed weights.
         (merged, "layers.2.mlp.experts.gate_up_proj"),
     ]
     for layer, prefix in cases:
-        assert config.get_quant_method(layer, prefix) is None, prefix
+        got = config.get_quant_method(layer, prefix)
+        assert isinstance(got, UnquantizedLinearMethod), prefix
+    for layer in (torch.nn.LayerNorm(4), SimpleNamespace()):
+        assert config.get_quant_method(layer, "fixture.attn.in_proj_a") is None
+
+
+def test_a_declined_linear_still_gets_a_method():
+    """``LinearBase`` raises if a quant config hands it nothing at all.
+
+    Declining has to be an explicit unquantized method, or a VAQ checkpoint
+    cannot be loaded by a model that has any linear outside the manifest --
+    which is every model, since the router gate never is. A non-linear is the
+    opposite: it falls back on its own, and handing it a method would claim
+    layers this format knows nothing about.
+    """
+    config = _claiming_config()
+    for cls in (
+        ReplicatedLinear,
+        MergedColumnParallelLinear,
+        QKVParallelLinear,
+        RowParallelLinear,
+    ):
+        layer = object.__new__(cls)
+        got = config.get_quant_method(layer, "layers.3.some.where.unpacked")
+        assert isinstance(got, UnquantizedLinearMethod), cls.__name__
+    assert config.get_quant_method(torch.nn.LayerNorm(4), "fixture.attn") is None
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        # The checkpoint's spelling, and the model's, after its own
+        # ``hf_to_vllm_mapper`` rewrote the root. Both have to reach the
+        # ``hyper_connection_mixer`` entry in the manifest.
+        "model.language_model.hyper_connection_mixer.input_mix_weight_up",
+        "language_model.model.hyper_connection_mixer.input_mix_weight_up",
+        "language_model.hyper_connection_mixer.input_mix_weight_up",
+        "model.hyper_connection_mixer.input_mix_weight_up",
+    ],
+)
+def test_config_recognises_a_weight_outside_any_layer_under_either_root(prefix):
+    """Weights above the first layer have no ``layers.N.`` to anchor on.
+
+    Everything else in the manifest is inside a layer, where the layer index
+    makes the root prefix irrelevant, so this is the one case where the two
+    spellings of the model root have to be reconciled explicitly -- and it
+    fails silently, leaving two tensors dense while the iterator still packs
+    them.
+    """
+    config = _claiming_config()
+    config._packed_names = config._packed_names | {
+        "hyper_connection_mixer.input_mix_weight_up"
+    }
+    layer = object.__new__(ReplicatedLinear)
+    got = config.get_quant_method(layer, prefix)
+    assert isinstance(got, VaqLinearMethod), prefix
 
 
 # ---------------------------------------------------------------------------
@@ -1501,10 +1554,10 @@ def test_config_does_not_let_an_expert_bank_claim_a_linear():
     """
     config = _moe_config()
     merged = object.__new__(MergedColumnParallelLinear)
-    assert config.get_quant_method(merged, "layers.2.mlp.experts") is None
-    assert (
-        config.get_quant_method(merged, "layers.2.mlp.experts.gate_up_proj") is None
-    )
+    for prefix in ("layers.2.mlp.experts", "layers.2.mlp.experts.gate_up_proj"):
+        got = config.get_quant_method(merged, prefix)
+        assert not isinstance(got, VaqLinearMethod), prefix
+        assert isinstance(got, UnquantizedLinearMethod), prefix
     # And a FusedMoE is not a LinearBase, so the linear names cannot claim it.
     assert config.get_quant_method(_fake_moe(), "fixture.attn.in_proj_a") is None
 
