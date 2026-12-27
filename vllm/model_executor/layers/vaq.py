@@ -726,6 +726,53 @@ def _cuda_decode(
     return out
 
 
+# ---------------------------------------------------------------------------
+# Row-range kernels: the packed-resident path.
+# ---------------------------------------------------------------------------
+
+# Must match kStreamPad in csrc/sm70_turbomind/ops/vaq_rows_sm70.cu. The kernels
+# read 12 bytes from a 4-byte-aligned base up to 3 bytes before the target, so
+# the last byte touched can be 10 past the end of a stream. The ops check for
+# this rather than padding on the caller's behalf, because copying three streams
+# per decode would cost more than the decode.
+STREAM_PAD = 16
+
+_ROW_OPS: tuple[Any, Any] | None = None
+_ROW_OPS_RESOLVED = False
+_ROW_OPS_CHECKED = False
+
+
+def _resolve_row_ops() -> tuple[Any, Any] | None:
+    """Resolve ``(decode_rows, gemv)`` once, or None if this build lacks them.
+
+    A wheel built without CUDA arch 7.0 -- or one predating these kernels -- must
+    still import and still decode correctly on the torch path, so resolution is
+    lazy and failure is not an error. It is, however, observable: see
+    :func:`has_vaq_row_ops`.
+    """
+    global _ROW_OPS, _ROW_OPS_RESOLVED
+    if not _ROW_OPS_RESOLVED:
+        _ROW_OPS_RESOLVED = True
+        try:
+            dec = torch.ops._C.sm70_vaq_decode_rows
+            mv = torch.ops._C.sm70_vaq_gemv
+        except (AttributeError, RuntimeError):
+            dec = mv = None
+        _ROW_OPS = (dec, mv) if callable(dec) and callable(mv) else None
+    return _ROW_OPS
+
+
+def has_vaq_row_ops() -> bool:
+    """Whether this build can decode a VAQ row range on device.
+
+    Reported rather than assumed. Falling back to torch silently is right for
+    correctness and wrong for performance -- the torch path is ~50x slower on a
+    V100 -- so a caller deciding whether to keep weights packed needs to be able
+    to ask, and an operator diagnosing a slow server needs to see the answer.
+    """
+    return _resolve_row_ops() is not None
+
+
 def dequant(
     payload: VaqPayload,
     container: VaqContainer,
