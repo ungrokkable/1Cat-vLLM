@@ -1090,6 +1090,99 @@ def test_a_packed_slice_decodes_to_the_same_rows(name, split):
 
 
 @pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+@pytest.mark.parametrize("experts", [2, 4])
+def test_a_fused_bank_slices_into_its_experts(name, experts):
+    """Cut a packed ``[E, out, in]`` bank into E independent experts.
+
+    This is the operation a packed MoE method performs once per expert at load
+    time, and it is the reason expert parallelism is available at all: a rank
+    holding 128 of 512 experts keeps exactly those 128 packed banks and never
+    sees the rest. The existing slice tests cut at arbitrary row counts; this
+    one cuts at *expert* boundaries and at the gate/up halves inside an expert,
+    because those are the offsets the loader actually asks for. ``gate_up_proj``
+    is ``[512, 1280, 2560]`` with gate and up concatenated along the row axis,
+    so the deconcatenation ``FusedMoE.load_weights`` does with ``chunk(2, 1)``
+    has to be reproducible as two row ranges -- if it were not, EP would be
+    unavailable and the experts would have to be decoded dense.
+    """
+    rec = MANIFEST["tensors"][name]
+    rows, cols = rec["shape"]
+    if rows % experts:
+        pytest.skip(f"{name} has {rows} rows, not divisible by {experts}")
+    cont = CONTAINERS[rec["container"]]
+    spec = cont.spec
+    per = rows // experts
+
+    bank = VaqResident(name, _payload(name), cont, (experts, per, cols))
+    # Folding the leading axes is what makes a bank addressable as rows at all.
+    assert (bank.m, bank.k) == (rows, cols)
+
+    payload = _payload(name)
+    for e in range(experts):
+        whole = slice_packed(payload, spec, rows, cols, e * per, (e + 1) * per)
+        got = VaqResident(
+            f"{name}[e{e}]", whole, cont, (1, per, cols)
+        ).decode(torch.float16)
+        want = bank.decode_rows(e * per, (e + 1) * per, torch.float16)
+        assert torch.equal(got.reshape(per, cols), want), f"expert {e} differs"
+
+        # And the halves of that expert are independently addressable, which is
+        # the gate/up split. Concatenating them must rebuild the expert exactly.
+        half = per // 2
+        lo = VaqResident(
+            f"{name}[e{e}.lo]",
+            slice_packed(payload, spec, rows, cols, e * per, e * per + half),
+            cont,
+            (1, half, cols),
+        ).decode(torch.float16)
+        hi = VaqResident(
+            f"{name}[e{e}.hi]",
+            slice_packed(payload, spec, rows, cols, e * per + half, (e + 1) * per),
+            cont,
+            (1, per - half, cols),
+        ).decode(torch.float16)
+        assert torch.equal(
+            torch.cat([lo.reshape(half, cols), hi.reshape(per - half, cols)], dim=0),
+            want,
+        ), f"expert {e} does not survive its gate/up split"
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+def test_a_resident_slice_matches_one_that_recomputed_its_offsets(name):
+    """``VaqResident.slice`` reuses the parent's row offsets; it must not drift.
+
+    ``slice_packed`` can derive the row offset table itself or take it as an
+    argument, and the resident always takes the cached one because deriving it
+    costs a full pass over the index stream -- eight seconds on a real expert
+    bank, once per expert, which is most of a fourteen-hour load. A cached table
+    that disagreed with a fresh one would be a silent corruption of every expert
+    in the model, so the two paths are compared bit-for-bit here, on the whole
+    tensor and at a cut that is neither the start nor a round number.
+
+    The second half is the reason the method exists at all: the slice must own
+    its bytes. A sub-resident that aliased the parent's streams would decode the
+    right numbers and pin all 512 experts in memory on every rank.
+    """
+    rec = MANIFEST["tensors"][name]
+    m, k = rec["shape"][0], rec["shape"][-1]
+    full = _resident(name)
+    for r0, r1 in [(0, m), (m // 3, m // 3 + max(1, m // 5)), (m - 1, m)]:
+        fast = full.slice(r0, r1)
+        slow = _sliced_resident(name, r0, r1)
+        assert fast.m == r1 - r0 and fast.k == k
+        for attr in ("codes", "index", "scale", "meta"):
+            a, b = getattr(fast, attr), getattr(slow, attr)
+            assert torch.equal(a, b), f"[{r0},{r1}) {attr} differs from a recompute"
+        assert torch.equal(
+            fast.decode(torch.float16), full.decode_rows(r0, r1, torch.float16)
+        ), f"[{r0},{r1}) decodes differently from the parent"
+
+    sub = full.slice(m // 4, m // 2)
+    assert sub.codes.data_ptr() != full.codes.data_ptr(), "the slice aliased the parent"
+    assert sub.codes.numel() < full.codes.numel(), "the slice copied the parent"
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
 def test_a_packed_slice_costs_its_share_of_the_parent(name):
     """A slice that copied the parent would pass every correctness test above.
 

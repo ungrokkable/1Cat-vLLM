@@ -176,6 +176,7 @@ def slice_packed(
     k: int,
     r0: int,
     r1: int,
+    row_bits: torch.Tensor | None = None,
 ) -> VaqPayload:
     """Rows ``[r0, r1)`` of a packed tensor, still packed.
 
@@ -189,10 +190,17 @@ def slice_packed(
 
     ``meta`` is copied whole. It is five bytes and holds the scale family and
     base, which describe the tensor's encoding rather than any particular rows.
+
+    Pass ``row_bits`` when cutting several ranges out of one tensor. Deriving it
+    costs a full pass over the index stream, which is negligible on a 48-row
+    fixture and about eight seconds on a ``[512, 1280, 2560]`` expert bank --
+    enough to turn loading a model into a fourteen-hour job, since an expert
+    bank is cut once per expert.
     """
     if not (0 <= r0 <= r1 <= m):
         raise VaqError(f"row range [{r0}, {r1}) outside [0, {m})")
-    row_bits, _ = _row_offsets(payload.index, spec, m, k)
+    if row_bits is None:
+        row_bits, _ = _row_offsets(payload.index, spec, m, k)
     spr = k // spec.N
     bpr = k // spec.S
     codes = _extract_bits(
@@ -216,6 +224,7 @@ class VaqResident:
         "scale",
         "meta",
         "spec",
+        "container",
         "shape",
         "m",
         "k",
@@ -252,6 +261,10 @@ class VaqResident:
         dev = payload.codes.device
         self.name = name
         self.spec = spec
+        # Kept so a slice can be built into a resident of its own without the
+        # caller threading the container through; the level tables below are the
+        # container's own cached tensors, so this costs a reference.
+        self.container = container
         self.shape = shape
         self.m, self.k = m, k
         self.codes = payload.codes
@@ -313,6 +326,43 @@ class VaqResident:
             f"VaqResident({self.name} {'x'.join(map(str, self.shape))} "
             f"spec={self.spec} {self.bits_per_param():.4f} b/p "
             f"{self.compression():.2f}x vs fp16)"
+        )
+
+    # -- sub-ranges ------------------------------------------------------------
+
+    def slice(self, r0: int, r1: int) -> "VaqResident":
+        """A resident over rows ``[r0, r1)`` of this one, with its own streams.
+
+        Row ranges are how a fused rank-3 tensor reaches a sharded world. A
+        ``[512, 1280, 2560]`` gate/up bank is 655360 rows and expert *e* is rows
+        ``[1280*e, 1280*(e+1))``; the gate/up split is another row range on top
+        of that. Rows cut exactly, so the result is a first-class
+        ``VaqResident`` that decodes, reports its size, and can be sliced again.
+
+        It does NOT alias the parent's storage: it holds its own trimmed index
+        and code streams, so the parent bank can be released once every expert
+        has been cut out. That is the point -- an expert-parallel rank keeps its
+        own experts and forgets the rest, rather than pinning all 512.
+
+        The row offsets come from ``self.row_bits`` instead of being recomputed.
+        Recomputing walks the whole index stream, ~7.6 s on a real bank, and a
+        fused layer would pay that once per expert per tensor -- 128 experts
+        across 49 layers is about fourteen hours of scanning to arrive at the
+        same answer every time. The sub-resident still recomputes offsets over
+        *its own* rows, which is cheap and re-validates that the slice's index
+        and code streams agree.
+        """
+        sub = slice_packed(
+            VaqPayload(self.codes, self.index, self.scale, self.meta),
+            self.spec,
+            self.m,
+            self.k,
+            r0,
+            r1,
+            row_bits=self.row_bits,
+        )
+        return VaqResident(
+            f"{self.name}[{r0}:{r1}]", sub, self.container, (r1 - r0, self.k)
         )
 
     # -- decode ----------------------------------------------------------------
