@@ -769,21 +769,35 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         kv_bytes = kv_cache_bytes_for_max_model_len(vllm_config)
         reserve_bytes = ple_vram_reserve_bytes(total_bytes)
         gmu = vllm_config.cache_config.gpu_memory_utilization
+        # This table is sized while layer 0 is still loading, so what the card
+        # reports as allocated is not what it will hold. A quantization format
+        # that can predict its own footprint from its manifest supplies the
+        # difference here; every other format reports zero and the measurement
+        # is taken as it always was.
+        quant = vllm_config.quant_config
+        pending_bytes = (
+            int(quant.pending_device_weight_bytes()) if quant is not None else 0
+        )
         spill = auto_ple_host_budget_bytes(
             table_bytes=table_bytes,
             device_total_bytes=total_bytes,
-            device_allocated_bytes=total_bytes - free_bytes,
+            device_allocated_bytes=total_bytes - free_bytes + pending_bytes,
             gpu_memory_utilization=gmu,
             kv_cache_bytes=kv_bytes,
             reserve_bytes=reserve_bytes,
         )
+        pending_note = (
+            f", {format_gib(pending_bytes)} of this format's weights not "
+            f"loaded yet" if pending_bytes else ""
+        )
         logger.info(
             "Qwen4Exp PLE auto placement: %s usable at gmu=%.2f, %s already "
-            "allocated, %s KV for %d tokens, %s reserve -> %s of the table do "
+            "allocated%s, %s KV for %d tokens, %s reserve -> %s of the table do "
             "not fit in device memory",
             format_gib(int(total_bytes * gmu)),
             gmu,
             format_gib(total_bytes - free_bytes),
+            pending_note,
             format_gib(kv_bytes),
             vllm_config.model_config.max_model_len,
             format_gib(reserve_bytes),

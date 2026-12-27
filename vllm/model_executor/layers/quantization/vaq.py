@@ -28,6 +28,7 @@ dies halfway through.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -51,6 +52,7 @@ from vllm.model_executor.layers.vaq import (
     VaqContainer,
     VaqError,
     VaqSpec,
+    _receivable,
     has_vaq_row_ops,
     is_vaq_blob,
     packed_tensor_names,
@@ -396,6 +398,117 @@ class VaqConfig(QuantizationConfig):
             raise NotImplementedError(
                 "VAQ does not quantize the KV cache; use --kv-cache-dtype auto."
             )
+
+    # ------------------------------------------------------------------
+    # Device footprint
+    # ------------------------------------------------------------------
+
+    #: A packed resident is the three bit streams (whose exact bit count the
+    #: sidecar records as ``bits``), the ``vaq_meta`` stream that
+    #: :class:`~vllm.model_executor.layers.vaq.VaqPayload` fixes at five bytes,
+    #: and the int64 row-offset table beside them -- one entry per row plus a
+    #: final end offset, so that a row's width is a subtraction.
+    _RESIDENT_META_BYTES = 5
+    _ROW_OFFSET_BYTES = 8
+
+    def _resident_bytes_from_record(
+        self, info: dict[str, Any], shape: list[int]
+    ) -> int:
+        """Device bytes a packed resident occupies, from its manifest record.
+
+        ``bits`` is exact -- it was checked against the shard headers of every
+        entry of a real checkpoint with no disagreement, and against a built
+        :class:`~vllm.model_executor.layers.vaq_resident.VaqResident` in the
+        test below -- but a record without one is not a reason to give up:
+        ``bp`` times the parameter count reproduces it to the bit, and a record
+        with neither is charged the dense fp16 size, which is the safe
+        direction for a memory floor.
+        """
+        params = math.prod(shape)
+        bits = info.get("bits")
+        if bits is None:
+            bp = info.get("bp")
+            if bp is None:
+                return params * 2
+            bits = params * float(bp)
+        return (
+            math.ceil(float(bits) / 8)
+            + self._RESIDENT_META_BYTES
+            + self._ROW_OFFSET_BYTES * (shape[0] + 1)
+        )
+
+    def pending_device_weight_bytes(self) -> int:
+        """Device bytes this checkpoint's weights will hold that no layer holds yet.
+
+        The Qwen4Exp n-gram table chooses how to split itself between device and
+        pinned host memory while layer 0 is still loading, by measuring a card
+        that has almost nothing on it. On this model that measurement was short
+        by the whole MoE stack: 15.6 GiB of experts per rank arrived after the
+        table had already claimed 11.9 GiB of a 28.6 GiB budget, and the boot
+        died at layer 34.
+
+        The manifest answers the question without waiting for the layers. Every
+        entry carries its shape and its exact packed bit count, so the resident
+        size follows from it. Two adjustments make it a per-rank number:
+
+        * Expert banks -- a rank-3 fused bank, or a per-expert rank-2 entry in a
+          precut checkpoint -- are divided by the expert-parallel size, because
+          each rank holds a subset of the experts in full.
+        * Everything else is charged at full size. A linear's weight shrinks by
+          the tensor-parallel size only if the layer splits it, and whether it
+          does is a property of the module, not of the manifest: ``o_proj`` is
+          row-parallel and holds the dense form at ``1/tp``, ``q_proj`` is
+          column-parallel and holds a packed row band, and a router gate is
+          replicated whole. The manifest cannot tell them apart, and a floor
+          that is too high only makes another allocation cautious.
+
+        Tensors that decode at load are charged their dense fp16 size, which is
+        what they become.
+        """
+        cached = getattr(self, "_pending_bytes", None)
+        if cached is not None:
+            return cached
+        from vllm.config import get_current_vllm_config_or_none
+
+        cfg = get_current_vllm_config_or_none()
+        if cfg is None or not self.tensors:
+            return 0
+        par = cfg.parallel_config
+        # Mirrors FusedMoEParallelConfig.make: expert parallelism flattens
+        # tensor, data and prefill-context parallelism into one expert group.
+        flat_tp = (
+            int(par.tensor_parallel_size)
+            * int(par.data_parallel_size)
+            * int(par.prefill_context_parallel_size)
+        )
+        ep = flat_tp if (par.enable_expert_parallel and flat_tp > 1) else 1
+
+        total = 0
+        for name, info in self.tensors.items():
+            if not isinstance(info, dict):
+                continue
+            shape = [int(d) for d in info.get("shape") or ()]
+            if not shape:
+                continue
+            rank = len(shape)
+            if self.packed and rank in (2, 3) and _receivable(name):
+                nbytes = self._resident_bytes_from_record(info, shape)
+            else:
+                nbytes = math.prod(shape) * 2
+            if rank == 3 or _expert_bank_owner(name) is not None:
+                nbytes //= ep
+            total += nbytes
+
+        logger.info(
+            "VAQ: %.2f GiB of this checkpoint's weights will sit in device "
+            "memory per rank (ep_size %d); layers built before the weights "
+            "load use this so they do not claim memory that is already spoken "
+            "for",
+            total / 2**30,
+            ep,
+        )
+        self._pending_bytes = total
+        return total
 
 
 class VaqLinearMethod(LinearMethodBase):

@@ -24,6 +24,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -35,6 +36,7 @@ from vllm.model_executor.layers.quantization import (
     QUANTIZATION_METHODS,
     get_quantization_config,
 )
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.vaq import (
     VaqConfig,
     VaqLinearMethod,
@@ -2885,3 +2887,142 @@ def test_a_precut_step_reassembles_gate_and_up_into_one_w1(monkeypatch):
             w1[slot], whole.decode_rows(g * per, (g + 1) * per, torch.float16)
         ), f"slot {slot} is not expert {g}'s [gate; up]"
 
+
+
+# --------------------------------------------------------------------------------------
+# Device footprint reported to layers built before the weights load
+# --------------------------------------------------------------------------------------
+
+
+def _parallel_config(tp: int, expert_parallel: bool = True) -> VllmConfig:
+    """A config claiming ``tp`` ranks, on a machine that has none.
+
+    ``ParallelConfig`` refuses a world size larger than the visible GPU count, so
+    the ranks are set after construction -- which is also how the number reaches
+    a worker, where the check has already run against that worker's own card.
+    """
+    cfg = VllmConfig()
+    par = cfg.parallel_config
+    par.tensor_parallel_size = tp
+    par.enable_expert_parallel = expert_parallel
+    return cfg
+
+
+#: The sidecar's records as written. ``MANIFEST`` is the same tensors under the
+#: layer-relative names a quant config is asked about, and these tests follow
+#: the bytes, not the naming.
+RECORDS = _read_json(SIDECAR)["tensors"]
+
+
+class _SilentConfig(QuantizationConfig):
+    """A format that leaves the card's own measurement alone."""
+
+    @classmethod
+    def get_name(cls):
+        return "silent"
+
+    @classmethod
+    def get_supported_act_dtypes(cls):
+        return [torch.float16]
+
+    @classmethod
+    def get_min_capability(cls):
+        return 70
+
+    @classmethod
+    def get_config_filenames(cls):
+        return []
+
+    @classmethod
+    def from_config(cls, config):
+        return cls()
+
+    def get_quant_method(self, layer, prefix):
+        return None
+
+
+def test_a_format_with_nothing_to_report_reports_zero():
+    """The hook is opt-in, and the default must be inert.
+
+    Every format but VAQ loads a resident the size of its checkpoint, so the
+    layer that measures the card is not being lied to and must see exactly what
+    it saw before the hook existed.
+    """
+    assert _SilentConfig().pending_device_weight_bytes() == 0
+
+
+def test_the_reported_footprint_is_the_size_a_real_resident_actually_has():
+    """The manifest record has to predict the device bytes, not approximate them.
+
+    The estimate is a floor under another allocation, so it is checked against
+    the thing itself: a resident built from the fixture's real streams, at its
+    own ``resident_bytes()``. If ``bits`` ever stops covering the index and
+    scale streams, or the row-offset table changes width, this is where it
+    shows -- not in a boot that dies forty minutes in.
+    """
+    config = _claiming_config()
+    for name in (ATTN, EXPERT):
+        rec = RECORDS[name]
+        got = config._resident_bytes_from_record(rec, list(rec["shape"]))
+        assert got == _resident(name).resident_bytes(), name
+
+
+@pytest.mark.parametrize("tp", [1, 4])
+def test_the_footprint_is_the_sum_of_the_residents_a_rank_will_hold(tp):
+    """Experts divide by the expert-parallel size; nothing else does.
+
+    A rank holds a subset of the experts in full, which is the one division the
+    manifest supports. Linear weights are charged whole even though tensor
+    parallelism will shrink most of them, because whether a given weight
+    shrinks is a property of the module that receives it and no layer exists
+    yet to ask.
+    """
+    config = _precut_config()
+    with set_current_vllm_config(_parallel_config(tp)):
+        total = config.pending_device_weight_bytes()
+
+    rec = RECORDS[EXPERT]
+    per_expert = config._resident_bytes_from_record(rec, list(rec["shape"]))
+    attn = RECORDS[ATTN]
+    expected = config._resident_bytes_from_record(attn, list(attn["shape"]))
+    # The fixture's own expert entry is named ``fixture.expert.gate_proj``, which
+    # is not an expert-block name, so it is charged whole like a linear.
+    expected += per_expert
+    expected += len(PRECUT_BANKS) * 2 * (per_expert // tp)
+    assert total == expected
+
+
+def test_the_footprint_charges_a_decoded_tensor_what_it_becomes():
+    """A weight whose layer declines it is fp16 on the card, streams or no streams.
+
+    The hyper-connection weights of a real checkpoint are exactly this case:
+    listed in the manifest, packed by nobody, and 2.2x the size of their own
+    streams once they are decoded.
+    """
+    config = _precut_config()
+    config.packed = False
+    with set_current_vllm_config(_parallel_config(1)):
+        total = config.pending_device_weight_bytes()
+
+    def dense(name):
+        return math.prod([int(d) for d in RECORDS[name]["shape"]]) * 2
+
+    # The six injected per-expert copies are the expert record again.
+    assert total == dense(ATTN) + 7 * dense(EXPERT)
+
+
+def test_the_footprint_is_cached_and_survives_a_worker_round_trip():
+    """A TP worker gets the config by unpickling, which skips ``__init__``.
+
+    The cached number rides in ``__dict__`` like ``packed`` does, so a worker
+    does not re-read 76k manifest records per layer that asks.
+    """
+    config = _precut_config()
+    with set_current_vllm_config(_parallel_config(4)):
+        first = config.pending_device_weight_bytes()
+        assert config.pending_device_weight_bytes() == first
+
+    revived = pickle.loads(pickle.dumps(config))
+    revived.packed = True
+    with set_current_vllm_config(_parallel_config(4)):
+        assert revived.pending_device_weight_bytes() == first

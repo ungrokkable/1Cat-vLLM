@@ -212,3 +212,26 @@ class QuantizationConfig(ABC):
             True if this config uses MXFP4 quantization, False otherwise
         """
         return False
+
+    def pending_device_weight_bytes(self) -> int:
+        """Device bytes this format's weights will hold that are not held yet.
+
+        A layer that sizes its *own* device allocation while it is being built
+        has to measure the card, and a model whose weights stream in layer by
+        layer makes that measurement optimistic: at layer 0 the card is still
+        nearly empty because the weights of layers 1..N have not arrived. A
+        format that can predict its own per-rank footprint from its manifest
+        alone says so here, and the measurement is corrected before it is
+        trusted.
+
+        Returns 0 for every format that does not opt in. That is the right
+        answer for anything whose resident weight is the same size as the
+        checkpoint's, because the layer that receives it allocates it as it
+        loads and nothing has to be predicted.
+
+        Implementations should over-count rather than under-count: the number
+        is a floor under a memory budget, and the failure mode of a floor that
+        is too low is an out-of-memory kill, while the cost of one that is too
+        high is only that some other allocation is placed more conservatively.
+        """
+        return 0

@@ -18,6 +18,7 @@ import vllm.models.qwen4_exp.common.ple as ple_common
 import vllm.models.qwen4_exp.nvidia.ple_layer as ple_module
 from tests.utils import set_lazy_env
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.model_loader.utils import device_loading_context
 from vllm.models.qwen4_exp.common.ple import (
@@ -2091,3 +2092,84 @@ def test_cascade_worker_reads_the_disk_tier_from_the_mapped_shards(
     assert torch.equal(served[on_disk], raw[ids.reshape(-1)][on_disk])
     # Rows the ranks hold themselves are not read, and not written either.
     assert served[~on_disk].eq(0x7F).all()
+
+
+class _ReportingConfig(QuantizationConfig):
+    """A quantization format that can say what its weights will occupy."""
+
+    def __init__(self, nbytes: int = 0) -> None:
+        super().__init__()
+        self.nbytes = nbytes
+
+    @classmethod
+    def get_name(cls):
+        return "reporting"
+
+    @classmethod
+    def get_supported_act_dtypes(cls):
+        return [torch.float16]
+
+    @classmethod
+    def get_min_capability(cls):
+        return 70
+
+    @classmethod
+    def get_config_filenames(cls):
+        return []
+
+    @classmethod
+    def from_config(cls, config):
+        return cls()
+
+    def get_quant_method(self, layer, prefix):
+        return None
+
+    def pending_device_weight_bytes(self):
+        return self.nbytes
+
+
+def _measured_spill(monkeypatch, quant_config):
+    """What the table decides to spill against a card that reports `free` of `total`.
+
+    Called through the class rather than an instance: the measurement reads the
+    device, the KV spec and the config, and none of the table's own state, so it
+    can be asked on a card that does not exist.
+    """
+    total, free, kv, reserve, table = 1000, 700, 100, 100, 800
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, total))
+    monkeypatch.setattr(
+        ple_module, "kv_cache_bytes_for_max_model_len", lambda config: kv
+    )
+    monkeypatch.setattr(ple_module, "ple_vram_reserve_bytes", lambda t: reserve)
+    cfg = VllmConfig(quant_config=quant_config)
+    # The measurement names the context in its log line and nothing else; a
+    # bare VllmConfig has no model until one is resolved.
+    cfg.model_config = SimpleNamespace(max_model_len=4096)
+    cfg.cache_config.gpu_memory_utilization = 0.9
+    with set_current_vllm_config(cfg):
+        return ple_module.Qwen4ExpPinnedHostEmbedding._device_spill_bytes(
+            None, torch.device("cuda:0"), table
+        )
+
+
+def test_the_table_spills_only_what_a_silent_format_leaves_room_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 900 usable of 1000 at gmu 0.9, 300 allocated, 100 KV, 100
+    # reserve: 400 of the 800-byte table fits, and only the rest is spilled.
+    assert _measured_spill(monkeypatch, None) == 400
+    assert _measured_spill(monkeypatch, _ReportingConfig(0)) == 400
+
+
+def test_the_table_spills_for_weights_that_are_not_on_the_card_yet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The measurement is taken while layer 0 is still loading.
+
+    A format whose weights arrive later has to say so, or the table takes the
+    whole card and the boot dies at whatever layer the experts reach. Every
+    byte reported is a byte the table stops assuming it may claim.
+    """
+    assert _measured_spill(monkeypatch, _ReportingConfig(200)) == 600
+    # Reporting more than the table needs spills the table, and no more.
+    assert _measured_spill(monkeypatch, _ReportingConfig(900)) == 800
