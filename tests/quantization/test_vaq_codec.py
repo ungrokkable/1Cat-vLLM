@@ -26,6 +26,7 @@ import torch
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
@@ -40,6 +41,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.quantization.vaq import (
     VaqConfig,
     VaqLinearMethod,
+    _row_shard,
 )
 from vllm.model_executor.layers.vaq import (
     SIDECAR_NAME,
@@ -2454,16 +2456,19 @@ def test_a_fused_moe_step_that_routes_here_nowhere_computes_nothing(monkeypatch)
 # ---------------------------------------------------------------------------
 
 
-class _FakeLinear(torch.nn.Module):
+class _FakeLinear(ColumnParallelLinear):
     """Enough of a ColumnParallelLinear for the method to talk to.
 
     A real one needs a process group. The method only reads ``tp_size`` and
-    ``tp_rank`` off the layer and asks whether it is row-parallel, so a plain
-    module with those two attributes exercises the same code.
+    ``tp_rank`` off the layer and asks which of the parallel classes it is, so a
+    subclass that skips ``__init__`` exercises the same code. It has to subclass
+    the real thing: ``_row_shard`` decides by class, because ``tp_size`` is set on
+    every linear and a plain module carrying one says nothing about how it
+    partitions.
     """
 
     def __init__(self, tp_size: int = 1, tp_rank: int = 0) -> None:
-        super().__init__()
+        torch.nn.Module.__init__(self)
         self.tp_size = tp_size
         self.tp_rank = tp_rank
 
@@ -2480,6 +2485,38 @@ class _FakeRowLinear(RowParallelLinear):
         torch.nn.Module.__init__(self)
         self.tp_size = tp_size
         self.tp_rank = tp_rank
+
+
+def _fake_qkv(
+    tp_size: int,
+    tp_rank: int,
+    num_kv_heads: int,
+    num_kv_head_replicas: int,
+    head_size: int,
+) -> QKVParallelLinear:
+    """A ``QKVParallelLinear`` with the head geometry ``__init__`` would have set.
+
+    ``QKVParallelLinear`` derives ``num_kv_heads`` and ``num_kv_head_replicas``
+    from the head count and the world size, and it is those two that decide
+    whether a rank's KV rows are a division or a whole replicated head.
+    """
+    layer = object.__new__(QKVParallelLinear)
+    torch.nn.Module.__init__(layer)
+    layer.tp_size = tp_size
+    layer.tp_rank = tp_rank
+    layer.num_kv_heads = num_kv_heads
+    layer.num_kv_head_replicas = num_kv_head_replicas
+    layer.head_size = head_size
+    layer.v_head_size = head_size
+    return layer
+
+
+def _fake_replicated(tp_size: int, tp_rank: int) -> ReplicatedLinear:
+    layer = object.__new__(ReplicatedLinear)
+    torch.nn.Module.__init__(layer)
+    layer.tp_size = tp_size
+    layer.tp_rank = tp_rank
+    return layer
 
 
 def _load_packed(
@@ -3026,3 +3063,79 @@ def test_the_footprint_is_cached_and_survives_a_worker_round_trip():
     revived.packed = True
     with set_current_vllm_config(_parallel_config(4)):
         assert revived.pending_device_weight_bytes() == first
+
+# --------------------------------------------------------------------------------------
+# Which rows of a checkpoint tensor a rank owns
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "rank, kv_band",
+    [
+        (0, (0, 256)),
+        (1, (0, 256)),
+        (2, (256, 512)),
+        (3, (256, 512)),
+    ],
+)
+def test_a_replicated_kv_head_is_taken_whole(rank, kv_band):
+    """Four ranks, two KV heads: a rank owns one whole head, not a quarter of one.
+
+    This is the geometry of Qwen3.8-Flash-Next at tp=4 -- 24 query heads, 2 KV
+    heads of 256 -- and getting it wrong is not a size error the loader notices.
+    ``QKVParallelLinear`` allocates ``num_kv_heads * head_size`` per rank and
+    narrows the checkpoint by ``tp_rank // num_kv_head_replicas``, so dividing the
+    rows by ``tp`` instead hands the attention a 128-row fragment of a head, and
+    the first forward dies in ``qkv.split`` with 3328 columns where it wanted
+    3584.
+    """
+    layer = _fake_qkv(
+        tp_size=4, tp_rank=rank, num_kv_heads=1, num_kv_head_replicas=2, head_size=256
+    )
+    assert _row_shard(layer, 512, "k") == kv_band
+    assert _row_shard(layer, 512, "v") == kv_band
+    # The query shard has enough heads to divide, and the gate doubles it.
+    assert _row_shard(layer, 12288, "q") == (rank * 3072, (rank + 1) * 3072)
+
+
+def test_kv_rows_divide_normally_once_heads_are_not_the_bottleneck():
+    """The replicated branch is the exception, not the new rule."""
+    layer = _fake_qkv(
+        tp_size=2, tp_rank=1, num_kv_heads=1, num_kv_head_replicas=1, head_size=256
+    )
+    assert _row_shard(layer, 512, "k") == (256, 512)
+    assert _row_shard(layer, 12288, "q") == (6144, 12288)
+
+
+def test_a_replicated_linear_keeps_every_row():
+    """``tp_size`` is set on every linear, so it cannot decide who splits.
+
+    ``LinearBase`` gives ``ReplicatedLinear`` a ``tp_size`` of the world size
+    while the layer holds the whole weight, so a rule of "column-parallel unless
+    row-parallel" cuts a replicated weight to a fraction of its rows and the
+    layer silently multiplies a partial matrix.
+    """
+    assert _row_shard(_fake_replicated(4, 2), 640) == (0, 640)
+    assert _row_shard(_FakeRowLinear(4, 2), 640) == (0, 640)
+    assert _row_shard(_FakeLinear(4, 2), 640) == (320, 480)
+
+
+def test_a_merged_qkv_concatenates_to_the_width_the_attention_expects():
+    """The end of the chain: three shards, one output, and the width is the sum.
+
+    ``VaqLinearMethod`` keeps merged shards apart and concatenates their outputs,
+    so a shard narrowed to the wrong row count shows up as a short tensor at the
+    first ``split`` rather than as an error anywhere near the cause.
+    """
+    method, layer = _load_packed(
+        [ATTN, ATTN, ATTN],
+        ["q", "k", "v"],
+        _fake_qkv(
+            tp_size=4, tp_rank=2, num_kv_heads=1, num_kv_head_replicas=2, head_size=8
+        ),
+    )
+    # q divides by tp; k and v are one replicated head each, and rank 2 shares
+    # head 1 with rank 3.
+    assert [w.n for w in layer._vaq_weights] == [12, 8, 8]
+    out = method.apply(layer, torch.zeros(3, 2560, dtype=torch.float16))
+    assert out.shape == (3, 28)

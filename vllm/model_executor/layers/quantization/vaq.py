@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     LinearBase,
     LinearMethodBase,
     MergedColumnParallelLinear,
@@ -649,7 +650,7 @@ class VaqLinearMethod(LinearMethodBase):
             raise VaqError(f"{name}: a linear weight is rank 2, got rank {len(shape)}")
         m, k = shape
 
-        r0, r1 = _row_shard(layer, m)
+        r0, r1 = _row_shard(layer, m, shard_id)
         k0, k1 = _col_shard(layer, k)
         label = f"{self.prefix}[{name}]"
 
@@ -697,19 +698,31 @@ class VaqLinearMethod(LinearMethodBase):
         return out
 
 
-def _row_shard(layer: torch.nn.Module, m: int) -> tuple[int, int]:
+def _row_shard(layer: torch.nn.Module, m: int, shard_id: Any = None) -> tuple[int, int]:
     """Rows of a checkpoint tensor this rank owns.
 
-    Column-parallel modules split the output dim, so a rank owns a contiguous
-    ``m / tp`` band and packing slices it exactly. Row-parallel and replicated
-    modules do not split it, so the rank holds every row.
+    Only a column-parallel module splits the output dim, so only one gets a band.
+    ``tp_size`` cannot be the test: :class:`LinearBase` sets it on every linear,
+    ``ReplicatedLinear`` included, so a replicated weight would otherwise be cut
+    to ``1/tp`` of its rows while the layer still expects all of them.
+
+    A ``QKVParallelLinear`` with fewer KV heads than ranks *replicates* them: a
+    rank owns one whole head and ``num_kv_head_replicas`` ranks share it. Dividing
+    those rows by ``tp`` instead hands the layer a fragment of a head, which is
+    not merely the wrong size -- it is a different head per rank.
     """
-    if isinstance(layer, RowParallelLinear):
+    if not isinstance(layer, ColumnParallelLinear):
         return 0, m
     tp = int(getattr(layer, "tp_size", 1))
     if tp <= 1:
         return 0, m
     rank = int(getattr(layer, "tp_rank", 0))
+    if isinstance(layer, QKVParallelLinear) and shard_id in ("k", "v"):
+        per = int(layer.num_kv_heads) * int(
+            layer.head_size if shard_id == "k" else layer.v_head_size
+        )
+        rank //= int(getattr(layer, "num_kv_head_replicas", 1))
+        return rank * per, (rank + 1) * per
     per = m // tp
     if m % tp:
         raise VaqError(
