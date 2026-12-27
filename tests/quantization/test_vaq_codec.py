@@ -935,6 +935,17 @@ def test_resident_device_decode_is_bit_identical(name):
     path -- if both resident paths fell back to torch this would still pass.
     """
     res = _resident_on(name, torch.device("cuda"))
+    # Close the vacuous pass. If the resident's own self-check ever retired the
+    # kernel, every decode below silently comes back from torch and matches
+    # dequant anyway -- a green run that scored nothing. Only the device path
+    # sets _DEVICE_DECODE_CHECKED, so arming it and watching it trip is how we
+    # know the kernel actually ran, and _DEVICE_DECODE_OK says it agreed.
+    vres_mod._DEVICE_DECODE_CHECKED = False
+    vres_mod._DEVICE_DECODE_OK = True
+    res.decode_rows(0, min(8, res.m), torch.float16)
+    assert vres_mod._DEVICE_DECODE_CHECKED, "the device path never ran"
+    assert vres_mod._DEVICE_DECODE_OK, "the resident retired the kernel as unsafe"
+
     ref = dequant(
         _payload(name),
         CONTAINERS[MANIFEST["tensors"][name]["container"]],
@@ -980,7 +991,13 @@ def test_resident_device_path_is_gated_on_dtype_and_chunking():
     wide = res.decode_rows(0, rows, torch.float32)
     assert not vres_mod._DEVICE_DECODE_CHECKED, "a wider dtype used the fp16 kernel"
     assert wide.dtype is torch.float32
-    assert torch.equal(wide, res.decode_rows(0, rows, torch.float16).float())
+    # Not torch.equal(wide, ...float()): the fp32 path returns the unrounded
+    # product while the fp16 path rounds it, so the two legitimately differ by
+    # the cast. Compare after the same rounding, which is the real claim -- that
+    # the two paths agree modulo the dtype the caller asked for.
+    assert torch.equal(
+        wide.to(torch.float16), res.decode_rows(0, rows, torch.float16)
+    ), "the fp32 and fp16 paths disagree beyond the cast"
 
 
 # ---------------------------------------------------------------------------
