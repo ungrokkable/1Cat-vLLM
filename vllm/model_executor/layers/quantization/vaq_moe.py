@@ -83,23 +83,6 @@ _GATE_UP_SHARDS = frozenset({"w1", "w3"})
 _DOWN_SHARDS = frozenset({"w2"})
 
 
-def _same_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Whether two tensors are the same bytes, not the same Python object.
-
-    ``FusedMoE.load_weights`` hands the gate/up bank over twice, once as ``w1``
-    and once as ``w3``, and it cannot hand over the same object: a packed blob is
-    1-D, so the loader's ``dim() == 3`` fused branch does not apply and it falls
-    through to ``loaded_weight.unsqueeze(0).unbind()``, which mints a fresh view
-    per call. Measured on the server: two calls, same ``data_ptr``, same
-    ``numel``, ``is`` False. Comparing identity made the guard below fire on every
-    real MoE layer, on the first boot that ever reached one with packing on.
-
-    Storage pointer plus length is the right question. Two banks that genuinely
-    differ cannot share both.
-    """
-    return a.data_ptr() == b.data_ptr() and a.numel() == b.numel()
-
-
 class VaqFusedMoEMethod(FusedMoEMethodBase):
     """A ``FusedMoE`` whose expert banks stay compressed in VRAM."""
 
@@ -175,7 +158,13 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
 
         self._num_local_experts = int(num_experts)
         layer._vaq_out_dtype = params_dtype
-        layer._vaq_banks: dict[str, torch.Tensor] = {}
+        # key -> (cpu residents, shape). Cut on arrival, not at
+        # process_weights_after_loading: see _make_weight_loader.
+        layer._vaq_banks: dict[str, tuple[list[VaqResident], tuple[int, int]]] = {}
+        # Identity of the blobs already taken, keyed by the stream they arrived on.
+        # The cut result shares nothing with its source, so the raw blob cannot be
+        # recognised again once the cut has replaced it.
+        layer._vaq_seen: dict[str, tuple[int, int]] = {}
 
         keep = {k: v for k, v in extra_weight_attrs.items() if k != "weight_loader"}
         for pname in ("w13_weight", "w2_weight"):
@@ -201,7 +190,11 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         The gate/up mapping calls this twice with the *same bytes*, once as shard
         ``w1`` and once as shard ``w3`` -- though not the same tensor object, since
         a blob is 1-D and the loader's ``unbind()`` mints a fresh view per call
-        (see :func:`_same_storage`). That split would run along the bank's row
+        (measured on the server: same ``data_ptr``, same ``numel``, ``is`` False).
+        Comparing object identity made the duplicate guard fire on every real MoE
+        layer, on the first boot that ever reached one with packing on; pointer
+        plus length is the right question, because two banks that genuinely differ
+        cannot share both. That split would run along the bank's row
         axis, which is the axis VAQ slices exactly, so the stored bank already
         *is* the ``[gate; up]`` layout the kernel wants: the second call is
         redundant rather than something to reconcile, and ``expert_id`` -- which
@@ -235,13 +228,31 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
                     f"{self.prefix}: VAQ expert banks arrive as shards w1/w3/w2, "
                     f"not {shard_id!r}"
                 )
-            prev = layer._vaq_banks.get(key)
-            if prev is not None and not _same_storage(prev, loaded_weight):
-                raise VaqError(
-                    f"{self.prefix}: two different packed banks arrived for {key}; "
-                    f"a fused expert block is one tensor"
-                )
-            layer._vaq_banks[key] = loaded_weight
+            seen = layer._vaq_seen.get(key)
+            here = (loaded_weight.data_ptr(), loaded_weight.numel())
+            if seen is not None:
+                if seen != here:
+                    raise VaqError(
+                        f"{self.prefix}: two different packed banks arrived for "
+                        f"{key}; a fused expert block is one tensor"
+                    )
+                return True if return_success else None
+            layer._vaq_seen[key] = here
+            # Cut now, while this is the only bank in the process.
+            #
+            # `process_weights_after_loading` runs after `load_weights` returns
+            # (base_loader.py:64 then :80), so deferring the cut means every MoE
+            # layer's *whole* bank is held at once: 62.19 GiB of expert streams
+            # per rank, measured off this checkpoint's shard headers, 248 GiB
+            # across four ranks on a box with 125 GB. The kernel OOM-killed three
+            # ranks silently and rank 0 reported the survivor's view -- a gloo
+            # "Connection reset by peer" mid-load, with no traceback from anyone.
+            #
+            # Cutting on arrival holds one bank at a time instead of all 49, and
+            # keeps only the 128 experts this rank owns: ~17 GiB per rank rather
+            # than 62. `VaqResident.slice` copies rather than aliases, which is
+            # what makes the release real rather than nominal.
+            layer._vaq_banks[key] = self._cut_bank_cpu(layer, loaded_weight, key)
             return True if return_success else None
 
         return weight_loader
@@ -250,19 +261,31 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
     # post-load
     # ------------------------------------------------------------------
 
-    def _cut_bank(
+    def _expected_shapes(self) -> tuple[tuple[int, int], tuple[int, int]]:
+        """The ``[rows, cols]`` each bank must have, per this layer's sharding."""
+        hidden = self.moe.hidden_dim
+        inter = self.moe.intermediate_size_per_partition
+        want13 = (2 * inter if self.moe.is_act_and_mul else inter, hidden)
+        want2 = (hidden, inter)
+        return want13, want2
+
+    def _cut_bank_cpu(
         self,
         layer: torch.nn.Module,
         blob: torch.Tensor,
         key: str,
-        device: torch.device,
     ) -> tuple[list[VaqResident], tuple[int, int]]:
-        """Slice a packed bank into one resident per expert this rank owns.
+        """Slice a packed bank into one *host* resident per expert this rank owns.
 
         The parent resident exists to derive the row offset table once. Slicing
         without it re-derives over all ``experts * rows`` rows per expert, which on
         a real bank is 7.6 s x 128 experts x 49 layers -- most of a fourteen-hour
         load, for the same table every time.
+
+        The residents stay on the CPU here. The device is not this function's
+        business -- the loader moves parameters after ``load_weights`` returns, and
+        the only reason to wait for it would be to hold every bank in the model in
+        host RAM until then, which is what killed the boot.
         """
         name, container_name, shape, payload = unpack_blob(blob)
         container = self.quant_config.containers.get(container_name)
@@ -287,7 +310,7 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
             sub = bank.slice(g * rows_per, (g + 1) * rows_per)
             out[local] = VaqResident(
                 f"{self.prefix}[{key}.e{g}]",
-                sub.payload.to(device),
+                sub.payload,
                 container,
                 (rows_per, cols),
             )
@@ -302,7 +325,7 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         return [r for r in out if r is not None], (rows_per, cols)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        banks: dict[str, torch.Tensor] | None = getattr(layer, "_vaq_banks", None)
+        banks = getattr(layer, "_vaq_banks", None)
         if not banks or set(banks) != {"w13", "w2"}:
             raise VaqError(
                 f"{self.prefix}: claimed as a packed VAQ expert block but "
@@ -311,26 +334,34 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
                 f"this build of the model does not create."
             )
         device = layer.w13_weight.device
-        self._w13, shape13 = self._cut_bank(layer, banks["w13"], "w13", device)
-        self._w2, shape2 = self._cut_bank(layer, banks["w2"], "w2", device)
-
-        hidden = self.moe.hidden_dim
-        inter = self.moe.intermediate_size_per_partition
-        want13 = (2 * inter if self.moe.is_act_and_mul else inter, hidden)
-        want2 = (hidden, inter)
+        # The cut already happened, on the host, as each bank arrived. All that is
+        # left is to put the bytes where the kernel will read them.
+        (cpu13, shape13), (cpu2, shape2) = banks["w13"], banks["w2"]
+        want13, want2 = self._expected_shapes()
         if shape13 != want13 or shape2 != want2:
             raise VaqError(
                 f"{self.prefix}: the checkpoint's banks are "
-                f"{'x'.join(map(str, (len(self._w13), *shape13)))} and "
-                f"{'x'.join(map(str, (len(self._w2), *shape2)))}, but this layer "
-                f"expects {'x'.join(map(str, (len(self._w13), *want13)))} and "
-                f"{'x'.join(map(str, (len(self._w2), *want2)))}. A fused gate/up "
+                f"{'x'.join(map(str, (len(cpu13), *shape13)))} and "
+                f"{'x'.join(map(str, (len(cpu2), *shape2)))}, but this layer "
+                f"expects {'x'.join(map(str, (len(cpu13), *want13)))} and "
+                f"{'x'.join(map(str, (len(cpu2), *want2)))}. A fused gate/up "
                 f"bank has to be [gate; up] along its row axis."
             )
+        self._w13 = [
+            VaqResident(r.name, r.payload.to(device), r.container, r.shape)
+            for r in cpu13
+        ]
+        self._w2 = [
+            VaqResident(r.name, r.payload.to(device), r.container, r.shape)
+            for r in cpu2
+        ]
         self._shape13, self._shape2 = shape13, shape2
-
         self._build_expert_maps(layer, len(self._w13), device)
+
+        # Drop the host copies. Nothing reads them again, and holding them would
+        # double the per-layer footprint for the rest of the run.
         layer._vaq_banks = {}
+        layer._vaq_seen = {}
 
         logger.info(
             "VAQ %s: %d experts packed, %.2f GiB resident "

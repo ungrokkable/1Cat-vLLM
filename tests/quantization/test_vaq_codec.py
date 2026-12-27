@@ -1755,8 +1755,18 @@ def test_config_recognises_a_weight_outside_any_layer_under_either_root(prefix):
 from vllm.model_executor.layers.fused_moe import FusedMoE  # noqa: E402
 from vllm.model_executor.layers.quantization.vaq_moe import (  # noqa: E402
     VaqFusedMoEMethod,
-    _same_storage,
 )
+
+
+def _same_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether two tensors are two names for one buffer.
+
+    This is the predicate the expert loader used to use, and the one a test has to
+    reach for to say "these two objects are the same bank" -- the loader itself
+    compares ``data_ptr`` and ``numel`` inline now, because a cut bank shares no
+    storage with the blob it came from.
+    """
+    return (a.data_ptr() == b.data_ptr()) and (a.numel() == b.numel())
 
 
 def _moe_config():
@@ -1885,13 +1895,13 @@ def _moe_method(experts: int) -> VaqFusedMoEMethod:
 def test_a_fused_moe_bank_is_cut_into_its_local_experts(name, experts):
     """Expert parallelism, checked where it is actually implemented.
 
-    ``_cut_bank`` is the only place a rank decides which experts it keeps, and a
-    mistake here is not a crash -- it is a rank computing with the wrong expert's
-    weights while every shape still lines up. So the check is bit-exact against
-    the uncut bank, and the expert map deliberately holds a *subset* with holes,
-    because that is what an EP rank's map looks like and it is the case where an
-    off-by-one in the global-to-local bookkeeping would land an expert's rows in
-    its neighbour's slot.
+    ``_cut_bank_cpu`` is the only place a rank decides which experts it keeps, and
+    a mistake here is not a crash -- it is a rank computing with the wrong
+    expert's weights while every shape still lines up. So the check is bit-exact
+    against the uncut bank, and the expert map deliberately holds a *subset* with
+    holes, because that is what an EP rank's map looks like and it is the case
+    where an off-by-one in the global-to-local bookkeeping would land an expert's
+    rows in its neighbour's slot.
     """
     rec = MANIFEST["tensors"][name]
     rows, cols = rec["shape"]
@@ -1907,7 +1917,7 @@ def test_a_fused_moe_bank_is_cut_into_its_local_experts(name, experts):
     method = _moe_method(len(keep))
     blob = pack_blob(name, rec["container"], (experts, per, cols), _payload(name))
 
-    got, shape = method._cut_bank(layer, blob, "w13", torch.device("cpu"))
+    got, shape = method._cut_bank_cpu(layer, blob, "w13")
     assert shape == (per, cols)
     assert len(got) == len(keep)
     for slot, g in enumerate(keep):
@@ -1917,6 +1927,13 @@ def test_a_fused_moe_bank_is_cut_into_its_local_experts(name, experts):
         assert got[slot].resident_bytes() < bank.resident_bytes() // 2, (
             "the rank kept more than its share of the bank"
         )
+        # The size report only means anything if the slice owns its bytes. A view
+        # would report the same number while pinning the whole bank, which is the
+        # difference between a rank holding 15 GiB and holding 62.
+        for stream in ("codes", "index", "scale"):
+            sub = getattr(got[slot], stream).untyped_storage()
+            whole = getattr(bank, stream).untyped_storage()
+            assert sub is not whole, f"expert {g}'s {stream} stream is a view"
 
 
 def test_a_fused_moe_loader_takes_blobs_and_refuses_dense_weights():
@@ -1967,8 +1984,14 @@ def test_a_fused_moe_loader_takes_blobs_and_refuses_dense_weights():
         expert_id=0,
         return_success=True,
     )
-    assert _same_storage(layer._vaq_banks["w13"], blob)
-    assert _same_storage(layer._vaq_banks["w2"], blob)
+    # The cut already happened, on the host, so what the layer holds is experts --
+    # not the blob. `test_the_loader_does_not_keep_the_bank_it_cut` is what proves
+    # the blob is gone.
+    for key in ("w13", "w2"):
+        residents, shape = layer._vaq_banks[key]
+        assert shape == (16, 2560)
+        assert len(residents) == 4
+        assert all(r.shape == (16, 2560) for r in residents)
 
     with pytest.raises(VaqError, match="layers.0.mlp.experts"):
         w13.weight_loader(
@@ -2009,6 +2032,15 @@ def test_a_fused_moe_layer_tolerates_a_fresh_view_of_the_same_bank():
     w13 = layer.w13_weight
     blob = _expert_blob()
 
+    cuts: list[str] = []
+    real_cut = method._cut_bank_cpu
+
+    def counting(layer_, blob_, key):
+        cuts.append(key)
+        return real_cut(layer_, blob_, key)
+
+    method._cut_bank_cpu = counting  # type: ignore[method-assign]
+
     first = blob.unsqueeze(0).unbind()[0]
     second = blob.unsqueeze(0).unbind()[0]
     assert first is not second, "the loader's own transformation must produce a new view"
@@ -2023,7 +2055,11 @@ def test_a_fused_moe_layer_tolerates_a_fresh_view_of_the_same_bank():
             expert_id=eid,
             return_success=True,
         )
-    assert _same_storage(layer._vaq_banks["w13"], blob)
+    # One bank, one cut. The second hand-off is recognised and dropped, which
+    # matters more than it did when the cut was deferred: cutting is ~11 s of
+    # slicing per bank, and doing it twice per layer per boot is not free.
+    assert cuts == ["w13"]
+    assert layer._vaq_seen["w13"] == (first.data_ptr(), first.numel())
 
 
 def test_a_fused_moe_layer_still_refuses_two_real_banks():
@@ -2097,9 +2133,55 @@ def test_a_fused_moe_layer_refuses_a_half_loaded_block():
     blob = pack_blob(
         name, MANIFEST["tensors"][name]["container"], (4, 16, 2560), _payload(name)
     )
-    layer._vaq_banks["w13"] = blob
+    w13 = layer.w13_weight
+    w13.weight_loader(
+        param=w13,
+        loaded_weight=blob,
+        weight_name="mlp.experts.w13_weight",
+        shard_id="w1",
+        expert_id=0,
+        return_success=True,
+    )
+    assert set(layer._vaq_banks) == {"w13"}
     with pytest.raises(VaqError, match="w13"):
         method.process_weights_after_loading(layer)
+
+
+def test_the_loader_does_not_keep_the_bank_it_cut():
+    """The whole reason the cut happens in the loader rather than after the load.
+
+    ``process_weights_after_loading`` runs after ``load_weights`` returns, so
+    deferring the cut kept every MoE layer's full bank alive at once: 62.19 GiB of
+    expert streams per rank, measured off this checkpoint's shard headers, 248 GiB
+    across four ranks on a box with 125 GB. The kernel OOM-killed three ranks
+    silently and rank 0 reported only the survivor's gloo "Connection reset by
+    peer".
+
+    A weakref is the direct check. `del` and a memory measurement would also pass
+    if the resident held a view of the blob, which is the regression to guard.
+    """
+    import weakref
+
+    method, layer = _moe_method_with_loader()
+    w13 = layer.w13_weight
+    blob = _expert_blob()
+    kept = weakref.ref(blob)
+    w13.weight_loader(
+        param=w13,
+        loaded_weight=blob,
+        weight_name="mlp.experts.w13_weight",
+        shard_id="w1",
+        expert_id=0,
+        return_success=True,
+    )
+    assert kept() is not None, "the bank is still live while the loader holds it"
+    del blob
+    assert kept() is None, (
+        "the loader kept the bank it cut from; a rank would hold all 512 experts "
+        "instead of the 128 it owns"
+    )
+    residents, _shape = layer._vaq_banks["w13"]
+    assert len(residents) == 4
 
 
 def test_packed_experts_refuse_tensor_parallelism():
@@ -2152,10 +2234,8 @@ def _routed_method(keep: list[int], n_experts: int):
     layer = _FakeMoELayer(keep, n_experts)
     method = _moe_method(len(keep))
     blob = pack_blob(EXPERT, rec["container"], (n_experts, per, cols), _payload(EXPERT))
-    method._w13, shape13 = method._cut_bank(
-        layer, blob, "w13", torch.device("cpu")
-    )
-    method._w2, shape2 = method._cut_bank(layer, blob, "w2", torch.device("cpu"))
+    method._w13, shape13 = method._cut_bank_cpu(layer, blob, "w13")
+    method._w2, shape2 = method._cut_bank_cpu(layer, blob, "w2")
     method._shape13, method._shape2 = shape13, shape2
     method._build_expert_maps(layer, len(keep), torch.device("cpu"))
     bank = VaqResident(EXPERT, _payload(EXPERT), cont, (n_experts, per, cols))
