@@ -1290,6 +1290,78 @@ def test_a_resident_slice_matches_one_that_recomputed_its_offsets(name):
     assert sub.codes.numel() < full.codes.numel(), "the slice copied the parent"
 
 
+def test_slicing_a_resident_does_not_rederive_the_row_offsets(monkeypatch):
+    """The cost of cutting a bank is the offset table, so the cut must not rebuild it.
+
+    Measured on the server against a real ``[512,1280,2560]`` bank: slicing 128
+    experts took 12.7 s, of which 0.1 s was moving bytes. The rest was
+    ``_row_offsets`` walking the index stream once per expert, for a table the
+    parent had already derived and which differs only by a constant shift. Across
+    98 banks on 4 ranks that is most of a 40-minute boot, and on the device it was
+    the transient allocation that tipped a nearly-full card into an OOM.
+
+    Byte-for-byte equality cannot catch this -- a recompute and a rebase agree,
+    which is the point of the other test. Only the call count distinguishes them,
+    so that is what is asserted here.
+    """
+    rec = next(iter(MANIFEST["tensors"].values()))
+    m = rec["shape"][0]
+    name = next(k for k, v in MANIFEST["tensors"].items() if v is rec)
+    full = _resident(name)
+
+    calls = {"n": 0}
+    real = vres_mod._row_offsets
+
+    def counting(*a, **kw):
+        calls["n"] += 1
+        return real(*a, **kw)
+
+    monkeypatch.setattr(vres_mod, "_row_offsets", counting)
+    calls["n"] = 0
+    for r0, r1 in [(0, 1), (m // 3, m // 3 + max(1, m // 5)), (m - 1, m)]:
+        sub = full.slice(r0, r1)
+        assert sub.m == r1 - r0
+    assert calls["n"] == 0, f"slice re-derived the table {calls['n']} times"
+
+    # And the table it did keep is the parent's, rebased -- not merely equal in
+    # value to a fresh derivation, but the shift of the parent's own entries.
+    r0, r1 = m // 3, m // 3 + max(1, m // 5)
+    sub = full.slice(r0, r1)
+    assert int(sub.row_bits[0]) == 0, "a slice's stream must start at bit zero"
+    assert torch.equal(
+        sub.row_bits, full.row_bits[r0 : r1 + 1] - full.row_bits[r0]
+    ), "the slice's offsets are not the parent's rebased"
+    assert sub.total_code_bits == int(full.row_bits[r1] - full.row_bits[r0])
+
+
+def test_a_supplied_row_bits_table_is_checked_before_use():
+    """A table is only skipped-over work if it is the right table for this resident.
+
+    Passing one bypasses the derivation, so the cheap structural checks are the
+    only thing between a mismatched table and every row after the mismatch
+    decoding from the wrong bit.
+    """
+    name = sorted(MANIFEST["tensors"])[0]
+    rec = MANIFEST["tensors"][name]
+    m, k = rec["shape"][0], rec["shape"][-1]
+    full = _resident(name)
+    cont = CONTAINERS[rec["container"]]
+    p = _payload(name)
+
+    with pytest.raises(VaqError, match="covers"):
+        VaqResident(name, p, cont, (m, k), row_bits=full.row_bits[:-1])
+    with pytest.raises(VaqError, match="int64"):
+        VaqResident(name, p, cont, (m, k), row_bits=full.row_bits.to(torch.int32))
+    # Right length, wrong tensor: the slack test is what has to catch this, and it
+    # does, because a table that does not end where the code stream ends cannot
+    # leave a slack in [0, 8).
+    with pytest.raises(VaqError, match="row offsets"):
+        VaqResident(
+            name, p, cont, (m, k),
+            row_bits=torch.arange(m + 1, dtype=torch.long) * 3,
+        )
+
+
 @pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
 def test_a_packed_slice_costs_its_share_of_the_parent(name):
     """A slice that copied the parent would pass every correctness test above.

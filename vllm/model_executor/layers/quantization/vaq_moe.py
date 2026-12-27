@@ -82,6 +82,102 @@ logger = logging.getLogger(__name__)
 _GATE_UP_SHARDS = frozenset({"w1", "w3"})
 _DOWN_SHARDS = frozenset({"w2"})
 
+# Device memory, reported from inside the load.
+#
+# A boot died at layer 44/49 with 30.96 GiB allocated by PyTorch on a card whose
+# VAQ weight floor measures 18.23 GiB. Nothing in the server's own log explains
+# the other 12.7 GiB: vLLM prints device memory during memory *profiling*, which
+# runs after weights, and the boot never got there. So the load reports it, and
+# reports who holds it, because guessing produced four plausible theories and no
+# answer.
+#
+# The inventory walks ``gc.get_objects()`` rather than the model, because
+# ``process_weights_after_loading`` is handed a layer and cannot see the rest of
+# the module tree. Shapes are the identification -- a ``[N, M]`` table is
+# unmistakable even without a name.
+_MEM_THRESHOLDS_GIB = (16.0, 20.0, 24.0, 28.0)
+_MEM_INVENTORIED: set[int] = set()
+_MEM_INVENTORY_BYTES = 64 * 2**20
+_VAQ_DEVICE_BYTES: dict[int | None, int] = {}
+_FIRST_LAYER_SEEN: set[int | None] = set()
+
+
+def _mem_note(device: torch.device) -> str:
+    """A one-line device memory reading, for appending to a load log line."""
+    if device.type != "cuda":
+        return ""
+    alloc = torch.cuda.memory_allocated(device) / 2**30
+    resv = torch.cuda.memory_reserved(device) / 2**30
+    peak = torch.cuda.max_memory_allocated(device) / 2**30
+    return f" | card {alloc:.2f} GiB alloc, {resv:.2f} reserved, {peak:.2f} peak"
+
+
+def _mem_inventory(device: torch.device, why: str, min_bytes: int = _MEM_INVENTORY_BYTES) -> None:
+    """Name every large tensor on ``device``, largest first.
+
+    Log-only, and deliberately blunt: it walks the garbage collector rather than
+    a tracker, so it cannot miss an allocation made by code that never heard of
+    VAQ. That is the point -- the missing memory is expected to belong to
+    something else in the process.
+    """
+    if device.type != "cuda":
+        return
+    import gc
+
+    agg: dict[tuple, list] = {}
+    for obj in gc.get_objects():
+        try:
+            if not torch.is_tensor(obj) or not obj.is_cuda:
+                continue
+            if obj.device != device:
+                continue
+            nbytes = obj.numel() * obj.element_size()
+        except Exception:
+            continue
+        if nbytes < min_bytes:
+            continue
+        row = agg.setdefault((tuple(obj.shape), str(obj.dtype)), [0, 0])
+        row[0] += 1
+        row[1] += nbytes
+
+    alloc = torch.cuda.memory_allocated(device) / 2**30
+    rows = sorted(agg.items(), key=lambda kv: -kv[1][1])[:16]
+    named = sum(r[1][1] for r in rows) / 2**30
+    logger.warning(
+        "VAQ MEM %s: %.2f GiB allocated on %s; %d tensors >= %d MiB, %.2f GiB of it",
+        why,
+        alloc,
+        device,
+        sum(r[1][0] for r in rows),
+        min_bytes // 2**20,
+        named,
+    )
+    for (shape, dtype), (count, nbytes) in rows:
+        logger.warning(
+            "VAQ MEM   %8.3f GiB  %d x %s %s",
+            nbytes / 2**30,
+            count,
+            "x".join(map(str, shape)),
+            dtype,
+        )
+    logger.warning(
+        "VAQ MEM   %.3f GiB is in tensors smaller than %d MiB or not reachable "
+        "from the collector",
+        alloc - named,
+        min_bytes // 2**20,
+    )
+
+
+def _mem_check(device: torch.device, where: str) -> None:
+    """Inventory once per threshold, so a growing card gets caught in the act."""
+    if device.type != "cuda":
+        return
+    alloc = torch.cuda.memory_allocated(device) / 2**30
+    for i, limit in enumerate(_MEM_THRESHOLDS_GIB):
+        if alloc >= limit and i not in _MEM_INVENTORIED:
+            _MEM_INVENTORIED.add(i)
+            _mem_inventory(device, f"{where} crossed {limit:.0f} GiB")
+
 
 class VaqFusedMoEMethod(FusedMoEMethodBase):
     """A ``FusedMoE`` whose expert banks stay compressed in VRAM."""
@@ -347,14 +443,42 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
                 f"{'x'.join(map(str, (len(cpu2), *want2)))}. A fused gate/up "
                 f"bank has to be [gate; up] along its row axis."
             )
-        self._w13 = [
-            VaqResident(r.name, r.payload.to(device), r.container, r.shape)
-            for r in cpu13
-        ]
-        self._w2 = [
-            VaqResident(r.name, r.payload.to(device), r.container, r.shape)
-            for r in cpu2
-        ]
+        # The most informative single reading of the whole boot: what the card
+        # already holds before any expert byte is added to it. If the weight
+        # floor is 18.23 GiB and the allocator ended at 30.96, this is where the
+        # difference either shows up or does not.
+        if device.index not in _FIRST_LAYER_SEEN:
+            _FIRST_LAYER_SEEN.add(device.index)
+            _mem_inventory(device, f"{self.prefix}: first MoE layer, before any expert")
+
+        try:
+            self._w13 = [
+                VaqResident(
+                    r.name,
+                    r.payload.to(device),
+                    r.container,
+                    r.shape,
+                    row_bits=r.row_bits.to(device),
+                    total_code_bits=r.total_code_bits,
+                )
+                for r in cpu13
+            ]
+            self._w2 = [
+                VaqResident(
+                    r.name,
+                    r.payload.to(device),
+                    r.container,
+                    r.shape,
+                    row_bits=r.row_bits.to(device),
+                    total_code_bits=r.total_code_bits,
+                )
+                for r in cpu2
+            ]
+        except torch.cuda.OutOfMemoryError:
+            # The traceback says where it ran out, which is never where the
+            # memory went. Name the holders before the process dies.
+            _mem_inventory(device, f"{self.prefix}: device OOM building residents")
+            raise
         self._shape13, self._shape2 = shape13, shape2
         self._build_expert_maps(layer, len(self._w13), device)
 
@@ -363,17 +487,22 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         layer._vaq_banks = {}
         layer._vaq_seen = {}
 
+        mine = sum(r.resident_bytes() for r in self._w13 + self._w2)
+        _VAQ_DEVICE_BYTES[device.index] = _VAQ_DEVICE_BYTES.get(device.index, 0) + mine
         logger.info(
             "VAQ %s: %d experts packed, %.2f GiB resident "
-            "(%dx%s / %dx%s)",
+            "(%dx%s / %dx%s)%s",
             self.prefix,
             len(self._w13),
-            sum(r.resident_bytes() for r in self._w13 + self._w2) / 2**30,
+            mine / 2**30,
             len(self._w13),
             "x".join(map(str, shape13)),
             len(self._w2),
             "x".join(map(str, shape2)),
+            _mem_note(device)
+            + f", {(_VAQ_DEVICE_BYTES.get(device.index, 0)) / 2**30:.2f} GiB of it VAQ",
         )
+        _mem_check(device, self.prefix)
 
     def _build_expert_maps(
         self, layer: torch.nn.Module, n_local: int, device: torch.device

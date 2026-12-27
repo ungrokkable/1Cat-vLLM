@@ -111,6 +111,31 @@ def _row_offsets(index: torch.Tensor, spec: Any, m: int, k: int):
     return off, int(off[m].item())
 
 
+def _checked_row_bits(
+    row_bits: torch.Tensor, dev: torch.device, m: int, name: str
+) -> torch.Tensor:
+    """Validate a caller-supplied offset table before trusting it as this one.
+
+    Cheap on purpose -- a dtype, a length and a device. The expensive question,
+    whether the table actually matches the code stream, is the slack test the
+    caller performs right after.
+    """
+    if row_bits.dtype != torch.long:
+        raise VaqError(
+            f"{name}: a supplied row_bits table must be int64, got {row_bits.dtype}"
+        )
+    if row_bits.numel() != m + 1:
+        raise VaqError(
+            f"{name}: a supplied row_bits table covers {row_bits.numel() - 1} "
+            f"rows, this resident has {m}"
+        )
+    if row_bits.device != dev:
+        raise VaqError(
+            f"{name}: row_bits is on {row_bits.device} but the streams are on {dev}"
+        )
+    return row_bits.contiguous()
+
+
 def _extract_bits(
     buf: torch.Tensor, b0: int, b1: int
 ) -> torch.Tensor:
@@ -246,7 +271,29 @@ class VaqResident:
         payload: VaqPayload,
         container: VaqContainer,
         shape: tuple[int, ...],
+        row_bits: torch.Tensor | None = None,
+        total_code_bits: int | None = None,
     ) -> None:
+        """``row_bits`` carries an already-derived offset table.
+
+        Deriving it is a full pass over the index stream, which is fine once and
+        ruinous repeated: an expert bank is cut into 128 residents per tensor per
+        layer, and a resident built on the device from a host resident that
+        already knows its own offsets would otherwise re-derive them on the GPU.
+        That pass unpacks the index to int64 in ``OFFSET_CHUNK_ROWS`` chunks, so
+        it transiently wants tens of megabytes per resident -- which is exactly
+        the allocation that tips a nearly-full card over.
+
+        Passing the table skips the derivation, not the check. The slack test
+        below still compares the table against the code stream, so a resident
+        whose offsets and bytes disagree still fails here. What it no longer
+        catches is an index stream cut wrong in a way that leaves the code stream
+        looking right -- and on the path that passes a table, the host resident
+        it came from already ran that check on the same bytes.
+
+        ``total_code_bits`` avoids a device read of ``row_bits[m]``, which would
+        be a host sync per resident on the load path.
+        """
         shape = tuple(int(d) for d in shape)
         if len(shape) < 2:
             raise VaqError(f"{shape}: VAQ stores matrices or fused stacks of them")
@@ -277,7 +324,15 @@ class VaqResident:
         self.level_offsets = container.level_offsets(dev)
         self.widths = container.width_table(dev)
 
-        self.row_bits, self._total_code_bits = _row_offsets(self.index, spec, m, k)
+        if row_bits is None:
+            self.row_bits, self._total_code_bits = _row_offsets(self.index, spec, m, k)
+        else:
+            self.row_bits = _checked_row_bits(row_bits, dev, m, name)
+            self._total_code_bits = (
+                int(self.row_bits[m])
+                if total_code_bits is None
+                else int(total_code_bits)
+            )
         slack = (int(self.codes.numel()) << 3) - self._total_code_bits
         if not 0 <= slack < 8:
             raise VaqError(
@@ -292,6 +347,11 @@ class VaqResident:
         self._scale_tab: torch.Tensor | None = None
 
     # -- size ------------------------------------------------------------------
+
+    @property
+    def total_code_bits(self) -> int:
+        """Bits of code stream this resident occupies. Known without a device read."""
+        return self._total_code_bits
 
     def stream_bytes(self) -> int:
         return int(
@@ -354,13 +414,22 @@ class VaqResident:
         has been cut out. That is the point -- an expert-parallel rank keeps its
         own experts and forgets the rest, rather than pinning all 512.
 
-        The row offsets come from ``self.row_bits`` instead of being recomputed.
-        Recomputing walks the whole index stream, ~7.6 s on a real bank, and a
-        fused layer would pay that once per expert per tensor -- 128 experts
-        across 49 layers is about fourteen hours of scanning to arrive at the
-        same answer every time. The sub-resident still recomputes offsets over
-        *its own* rows, which is cheap and re-validates that the slice's index
-        and code streams agree.
+        The row offsets come from ``self.row_bits`` instead of being recomputed,
+        rebased so the sub-resident's stream still starts at bit zero. Deriving
+        them walks the index stream, and a fused bank is cut once per expert per
+        tensor: 128 experts across 49 layers is ~7.6 s per derivation, which is
+        most of a fourteen-hour load spent arriving at the same answer every
+        time. Measured on the server, reusing the table took a 128-expert cut
+        from 12.7 s to 0.1 s.
+
+        What is *not* skipped is the agreement check. The sub-resident still
+        compares its own code stream length against the last offset, so offsets
+        and bytes that disagree still raise. Re-deriving over the slice's own
+        index would additionally catch a mis-cut index stream, but that cut is
+        ``_extract_bits`` with a per-row width that is a closed-form constant --
+        and ``test_a_resident_slice_matches_one_that_recomputed_its_offsets``
+        compares all four streams and the decode of a slice against a resident
+        that did recompute, on every fixture tensor.
         """
         sub = slice_packed(
             self.payload,
@@ -371,8 +440,14 @@ class VaqResident:
             r1,
             row_bits=self.row_bits,
         )
+        base = self.row_bits[r0]
         return VaqResident(
-            f"{self.name}[{r0}:{r1}]", sub, self.container, (r1 - r0, self.k)
+            f"{self.name}[{r0}:{r1}]",
+            sub,
+            self.container,
+            (r1 - r0, self.k),
+            row_bits=self.row_bits[r0 : r1 + 1] - base,
+            total_code_bits=int(self.row_bits[r1]) - int(base),
         )
 
     # -- decode ----------------------------------------------------------------
