@@ -11,7 +11,7 @@ import torch
 from torch import nn
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-from vllm.config import ModelConfig
+from vllm.config import ModelConfig, get_current_vllm_config_or_none
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
@@ -136,6 +136,25 @@ def _missing_module_filter(model: nn.Module) -> Callable[[str], bool] | None:
     return missing_module_filter(
         stack_modules, language_model_modules, multimodal_modules
     )
+
+
+def vaq_packed_weights_wanted() -> bool:
+    """Whether the quantization config in play wants VAQ weights left packed.
+
+    Read from the live :class:`VllmConfig`, which is the only place this can
+    come from. ``ModelConfig`` carries no quant config in this fork, and the
+    module global ``VaqConfig.__init__`` used to set lives in the process that
+    built the config -- a TP worker deserializes the config instead of building
+    one, so it never runs ``__init__`` and would read "no" forever. That
+    mismatch is what made the API server log ``490 packed`` and every worker log
+    ``0 kept packed``, each worker then refusing the dense weight its own
+    iterator produced.
+
+    ``False`` when there is no config to ask, which is what a dense load wants.
+    """
+    vllm_config = get_current_vllm_config_or_none()
+    quant_config = getattr(vllm_config, "quant_config", None)
+    return bool(getattr(quant_config, "packed", False))
 
 
 class DefaultModelLoader(BaseModelLoader):
@@ -356,7 +375,10 @@ class DefaultModelLoader(BaseModelLoader):
         )
 
     def _get_weights_iterator(
-        self, source: "Source", vaq_dtype: torch.dtype | None = None
+        self,
+        source: "Source",
+        vaq_dtype: torch.dtype | None = None,
+        vaq_packed: bool = False,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -463,7 +485,10 @@ class DefaultModelLoader(BaseModelLoader):
         # first would impose a second rounding the encoder never accounted for.
         # No-op unless hf_folder has a vaq.json sidecar.
         weights_iterator = wrap_vaq_weights_iterator(
-            weights_iterator, hf_folder, out_dtype=vaq_dtype or torch.float16
+            weights_iterator,
+            hf_folder,
+            out_dtype=vaq_dtype or torch.float16,
+            packed=vaq_packed,
         )
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
@@ -532,8 +557,14 @@ class DefaultModelLoader(BaseModelLoader):
         elif skip_weight is None:
             skip_weight = model_skip
         # VAQ decodes to whatever the model will actually hold, so a bf16
-        # checkpoint does not detour through fp16 on the way in.
+        # checkpoint does not detour through fp16 on the way in.  Whether it
+        # decodes at all is the quantization config's decision, and it has to be
+        # read from the live object: `model_config` carries no quant config in
+        # this fork, and nothing `VaqConfig.__init__` filed in module memory
+        # survives the trip to a TP worker, which deserializes the config and so
+        # never runs `__init__`.
         vaq_dtype = model_config.dtype
+        vaq_packed = vaq_packed_weights_wanted()
         primary_weights = DefaultModelLoader.Source(
             model_config.model,
             model_config.revision,
@@ -543,14 +574,14 @@ class DefaultModelLoader(BaseModelLoader):
             skip_weight=skip_weight,
             map_weight=getattr(model, "map_checkpoint_weight", None),
         )
-        yield from self._get_weights_iterator(primary_weights, vaq_dtype)
+        yield from self._get_weights_iterator(primary_weights, vaq_dtype, vaq_packed)
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source],
             getattr(model, "secondary_weights", ()),
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(source, vaq_dtype)
+            yield from self._get_weights_iterator(source, vaq_dtype, vaq_packed)
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(

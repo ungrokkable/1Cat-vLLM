@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import os
+import pickle
 from types import SimpleNamespace
 
 import numpy as np
@@ -1507,6 +1508,89 @@ def test_iterator_still_decodes_when_packing_was_not_requested():
     for name in EXPECTED:
         assert not is_vaq_blob(out[name])
         assert out[name].shape == tuple(MANIFEST["tensors"][name]["shape"])
+
+
+def test_the_packed_decision_arrives_even_in_a_process_that_never_decided_it():
+    """The four TP workers never ran `VaqConfig.__init__`, and must still pack.
+
+    The first real serve died with "claimed as a VAQ weight but the checkpoint
+    offered a dense (48, 2560) tensor": the API server logged `490 packed`, the
+    workers logged `0 kept packed`. Each worker had attached `VaqLinearMethod`
+    and then refused the dense weight its own iterator produced, because the
+    flag lived in process memory and a deserialized config does not run
+    `__init__`. This is that worker: no global set, decision passed in.
+    """
+    assert vaq_module.packed_weights_requested() is False
+    out = dict(wrap_weights_iterator(_coded_entries(), DATA, packed=True))
+    for name in EXPECTED:
+        assert is_vaq_blob(out[name]), name
+
+
+def test_the_passed_flag_beats_the_process_global():
+    """A config that says no says no, even in a process that said yes.
+
+    Otherwise the legacy global would still be able to hand a byte blob to a
+    dense loader, which is the failure the flag exists to prevent.
+    """
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(vaq_module, "_PACKED_REQUESTED", True)
+    try:
+        out = dict(wrap_weights_iterator(_coded_entries(), DATA, packed=False))
+    finally:
+        monkey.undo()
+    for name in EXPECTED:
+        assert not is_vaq_blob(out[name])
+
+
+def test_a_deserialized_config_carries_the_decision_but_not_the_global():
+    """Why the loader reads the attribute instead of trusting the global.
+
+    Unpickling does not run `__init__`, so the attribute is the only part of the
+    decision that crosses a process boundary. Asserting the global stayed down
+    is the point: if a future change made unpickling restore it, passing the
+    attribute would look redundant and could be "cleaned up" into this bug.
+    """
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(vaq_module, "has_vaq_row_ops", lambda: True)
+    monkey.setattr(vaq_module, "_PACKED_REQUESTED", False)
+    config = VaqConfig.from_config(_read_json(SIDECAR))
+    assert config.packed is True, "row ops present, so packing was granted"
+    assert vaq_module.packed_weights_requested() is True
+
+    # A fresh worker: nothing in its memory says anything about VAQ.
+    monkey.setattr(vaq_module, "_PACKED_REQUESTED", False)
+    arrived = pickle.loads(pickle.dumps(config))
+
+    assert arrived.packed is True
+    assert vaq_module.packed_weights_requested() is False
+    monkey.undo()
+
+
+def test_the_loader_asks_the_live_config_not_the_model_config():
+    """Where the loader reads the decision from, pinned to the one object that has it.
+
+    `model_config.quant_config` looks like the obvious source and is not one:
+    this fork keeps the quantization config on `VllmConfig`, so the "obvious"
+    version raises AttributeError in the middle of a load instead of answering no.
+    """
+    import vllm.model_executor.model_loader.default_loader as dl
+    from vllm.config import ModelConfig
+
+    assert not hasattr(ModelConfig, "quant_config"), (
+        "ModelConfig gained a quant_config; check whether it is the same object"
+        " the workers hold before switching the loader back to it"
+    )
+
+    monkey = pytest.MonkeyPatch()
+    for cfg, want in [
+        (None, False),
+        (SimpleNamespace(quant_config=None), False),
+        (SimpleNamespace(quant_config=SimpleNamespace(packed=False)), False),
+        (SimpleNamespace(quant_config=SimpleNamespace(packed=True)), True),
+    ]:
+        monkey.setattr(dl, "get_current_vllm_config_or_none", lambda cfg=cfg: cfg)
+        assert dl.vaq_packed_weights_wanted() is want, cfg
+    monkey.undo()
 
 
 # ---------------------------------------------------------------------------

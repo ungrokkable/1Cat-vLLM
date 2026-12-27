@@ -214,6 +214,10 @@ class VaqConfig(QuantizationConfig):
             _owner(n) for n in packed_tensor_names(tensors, ranks=(3,))
         }
         self.packed = request_packed_weights(bool(packed or self._moe_owners))
+        # `self.packed` is the copy that matters. The global above only ever
+        # covers the process that got here; a TP worker receives this object by
+        # deserialization, which does not run __init__, and reads the attribute
+        # instead. The loader passes it to the weights iterator explicitly.
         if (packed or self._moe_owners) and not self.packed:
             logger.info(
                 "VAQ: this build has no sm70 row kernels, so every tensor decodes "

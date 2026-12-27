@@ -1062,9 +1062,15 @@ _PACKED_REQUESTED = False
 
 
 def request_packed_weights(enabled: bool = True) -> bool:
-    """Ask :func:`wrap_weights_iterator` to hand rank-2 entries on packed.
+    """Record that a :class:`VaqConfig` in *this* process wants packed weights.
 
-    Only a :class:`VaqConfig` can ask, because only it knows a layer will be
+    Kept for callers that have no config to hand the iterator. The loader does
+    have one and passes ``packed=`` to :func:`wrap_weights_iterator` instead,
+    which is the only thing that can be correct: this flag lives in process
+    memory, and the process that streams weights is normally a TP worker holding
+    a *deserialized* config, for which ``__init__`` never ran.
+
+    Only a :class:`VaqConfig` should ask, because only it knows a layer will be
     around to receive the result. The weights iterator is installed for *any*
     load of a directory holding a ``vaq.json``, including one where the operator
     never passed ``--quantization vaq``; packing there would hand a byte blob to
@@ -1168,8 +1174,19 @@ def wrap_weights_iterator(
     weights: Any,
     model_dir: str | Path | None,
     out_dtype: torch.dtype = torch.float16,
+    packed: bool | None = None,
 ) -> Any:
     """Turn a checkpoint iterator's VAQ entries back into dense tensors.
+
+    ``packed`` is the caller's answer to "will a VAQ layer be here to receive a
+    byte blob". It is passed, not read from process state, because the process
+    that loads weights is usually not the process that built the quantization
+    config: a worker receives a *deserialized* ``VaqConfig``, and unpickling does
+    not run ``__init__``, so a flag set there is invisible here. Leaving it to
+    process state made every worker decode all 788 tensors densely while still
+    attaching ``VaqLinearMethod``, which then refused the dense weight it was
+    handed. ``None`` falls back to :func:`packed_weights_requested` for callers
+    with no config to consult -- tests, mostly.
 
     The four ``<name>.vaq_*`` byte streams arrive in shard order, which is not
     necessarily together, so a name is held until its last stream lands.
@@ -1201,7 +1218,9 @@ def wrap_weights_iterator(
         return weights
     manifest, containers = loaded
     wanted = manifest["tensors"]
-    pack = packed_tensor_names(wanted) if packed_weights_requested() else set()
+    if packed is None:
+        packed = packed_weights_requested()
+    pack = packed_tensor_names(wanted) if packed else set()
 
     def generate() -> Any:
         pending: dict[str, dict[str, torch.Tensor]] = {}
