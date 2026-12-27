@@ -72,10 +72,15 @@
 // cost more than the decode itself. The ops therefore *check* for the padding and
 // refuse rather than silently reading off the end.
 
-#include <torch/extension.h>
+// torch/all.h + torch/library.h, not torch/extension.h: _C is built against the
+// limited Python API, and extension.h pulls pybind11, which does not compile
+// under Py_LIMITED_API. Every other op in this directory follows the same rule.
+#include <torch/all.h>
+#include <torch/library.h>
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
