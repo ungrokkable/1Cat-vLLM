@@ -1350,6 +1350,77 @@ def test_packed_tensor_names_separates_the_two_ranks():
     }
 
 
+def test_packed_tensor_names_leaves_out_a_module_that_cannot_be_quantized():
+    """The hyper-connection mixes are built with ``quant_config=None``.
+
+    ``hyperconnection.py`` constructs its linears that way on purpose and stages
+    their weights on the CPU, so no quant config is ever consulted for them and
+    a blob handed to their loader would die on shape. They have to be decoded at
+    load instead, which the iterator already does for anything outside this set.
+    """
+    tensors = {
+        "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight": {
+            "shape": [320, 10240],
+            "container": "attn",
+        },
+        "mtp.hyper_connection_mixer.input_mix_weight_up.weight": {
+            "shape": [320, 10240],
+            "container": "attn",
+        },
+        "language_model.model.layers.3.mlp_hyper_connection.block_inject_weight.weight": {
+            "shape": [320, 10240],
+            "container": "attn",
+        },
+        "model.language_model.layers.0.self_attn.q_proj.weight": {
+            "shape": [12288, 2560],
+            "container": "attn",
+        },
+    }
+    assert packed_tensor_names(tensors) == {
+        "model.language_model.layers.0.self_attn.q_proj.weight"
+    }
+
+
+def test_an_unreceivable_tensor_is_decoded_even_when_packing_is_on(monkeypatch):
+    """The exclusion has to reach the iterator, not just the claim rule.
+
+    The checkpoint ships the hyper-connection mixes as coded streams and ships
+    no dense copy, so "not packed" must mean "decoded here" rather than
+    "absent". This aliases a fixture tensor onto a hyper-connection name and
+    checks the two names take different paths from the same streams.
+    """
+    alias = (
+        "model.language_model.layers.0.attn_hyper_connection"
+        ".input_mix_weight_down.weight"
+    )
+    info = dict(MANIFEST["tensors"][ATTN])
+    extended = dict(MANIFEST["tensors"])
+    extended[alias] = info
+    monkeypatch.setattr(
+        vaq_module,
+        "load_vaq_manifest",
+        lambda _d: ({**MANIFEST, "tensors": extended}, CONTAINERS),
+    )
+    monkeypatch.setattr(vaq_module, "_PACKED_REQUESTED", True)
+
+    entries = list(_coded_entries())
+    for suffix in STREAM_SUFFIXES:
+        entries.append((f"{alias}.{suffix}", _streams()[f"{ATTN}.{suffix}"]))
+
+    pack = packed_tensor_names(extended)
+    assert ATTN in pack and alias not in pack
+
+    out = dict(wrap_weights_iterator(entries, DATA))
+    assert is_vaq_blob(out[ATTN])
+    got = out[alias]
+    assert not is_vaq_blob(got)
+    assert tuple(got.shape) == tuple(info["shape"])
+    assert torch.equal(
+        got,
+        dequant(_payload(ATTN), CONTAINERS[info["container"]], tuple(info["shape"])),
+    )
+
+
 def test_iterator_packs_rank_two_and_the_numbers_do_not_move(monkeypatch):
     monkeypatch.setattr(vaq_module, "_PACKED_REQUESTED", True)
     out = dict(wrap_weights_iterator(_coded_entries(), DATA))

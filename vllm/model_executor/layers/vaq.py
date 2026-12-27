@@ -378,7 +378,15 @@ def _check_level_precision(name: str, c: VaqContainer) -> None:
     """
     for ci, mags in enumerate(c.curves):
         for li, v in enumerate(mags):
-            f = torch.tensor(v, dtype=torch.float32).item()
+            # Round-tripping through torch would make a pure manifest check
+            # depend on the active device, and the model is built on the meta
+            # device, where `.item()` has no value to return. struct refuses
+            # a value float32 cannot hold at all rather than saturating, which
+            # is the same verdict the finite check below reaches.
+            try:
+                f = struct.unpack("<f", struct.pack("<f", v))[0]
+            except OverflowError:
+                f = math.inf
             if f == 0.0 and v != 0.0:
                 raise VaqError(
                     f"{name}: curve {ci} level {li} = {v!r} underflows float32"
@@ -1051,6 +1059,45 @@ def packed_weights_requested() -> bool:
     return _PACKED_REQUESTED
 
 
+# Modules the model builds with ``quant_config=None``, hard-coded, so no
+# quantization config is ever consulted for them and a packed blob handed to
+# their weight loader is a shape error in the middle of a load. The
+# hyper-connection mixes are built that way on purpose and stage their weights
+# on the CPU (``_vllm_keep_on_cpu``), so nothing downstream could take a VAQ
+# method for them even if one were offered.
+#
+# They are coded in the checkpoint already, and re-converting 164 GiB to store
+# 0.54 GiB differently is not worth it: leaving them out of the packed set
+# makes the weights iterator decode them in place, which is the fallback the
+# iterator already has for any name no layer claims. The cost is 659 M params
+# held dense (1.23 GiB in fp16) instead of coded, 0.5% of the coded weights --
+# they compress at 0.44 of bf16, the same as every other rank-2 family, so this
+# is a real if small loss taken deliberately.
+#
+# Matched on the owner's last component, so the per-layer mixes and the
+# model-level and MTP copies are all covered by one entry.
+UNRECEIVABLE_OWNERS = frozenset(
+    {
+        "attn_hyper_connection",
+        "mlp_hyper_connection",
+        "hyper_connection_mixer",
+    }
+)
+
+
+def _receivable(name: str) -> bool:
+    """Whether some layer could actually take this tensor packed.
+
+    Decided from the name alone, like the rest of the rule, so the weights
+    iterator and :class:`VaqConfig` cannot disagree about it. The owning
+    module is the second-to-last segment of a checkpoint weight name, which
+    needs none of the layer-relative normalisation the claim rule does: the
+    owner is the same however the model root is spelled.
+    """
+    parts = name.removesuffix(".weight").split(".")
+    return not (len(parts) >= 2 and parts[-2] in UNRECEIVABLE_OWNERS)
+
+
 def packed_tensor_names(
     tensors: dict[str, Any], ranks: tuple[int, ...] = (2, 3)
 ) -> set[str]:
@@ -1062,20 +1109,25 @@ def packed_tensor_names(
     claims -- or the reverse -- is a load that dies in the middle.
 
     Rank 2 is the set of ordinary matrix weights: attention and linear-attention
-    projections, the hyper-connection mixes, the shared expert. Rank 3 is a fused
-    ``[512, 1280, 2560]`` expert bank, which is 95% of the checkpoint's bytes and
-    is taken apart per expert by :class:`VaqFusedMoEMethod` rather than being
-    decoded whole.
+    projections, the shared expert, and everything else a linear layer can take.
+    Rank 3 is a fused ``[512, 1280, 2560]`` expert bank, which is 95% of the
+    checkpoint's bytes and is taken apart per expert by
+    :class:`VaqFusedMoEMethod` rather than being decoded whole.
 
     ``ranks`` exists because the two ranks are claimed by different kinds of
     layer. :class:`VaqConfig` matches rank-2 names against *linear* layers, and
     letting rank-3 names into that comparison would let an expert bank's name
     claim an unrelated linear that happened to share its owner.
+
+    Entries whose owning module is never given a quantization method are left
+    out entirely -- see :data:`UNRECEIVABLE_OWNERS`.
     """
     return {
         name
         for name, info in tensors.items()
-        if isinstance(info, dict) and len(info.get("shape") or ()) in ranks
+        if isinstance(info, dict)
+        and len(info.get("shape") or ()) in ranks
+        and _receivable(name)
     }
 
 
