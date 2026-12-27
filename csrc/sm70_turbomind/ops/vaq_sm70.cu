@@ -285,8 +285,11 @@ torch::Tensor vaq_decode(torch::Tensor codes, torch::Tensor index,
   sub_bit0 = cum - sub_bit0;
   args.sub_bit0 = sub_bit0.data_ptr<int64_t>();
 
-  vaq_decode_kernel<<<blocks, threads, 0, stream>>>(args,
-                                                    out.data_ptr<__half>());
+  // at::Half, not __half: ATen only exports data_ptr<T> for a fixed list of
+  // types and __half is not on it, so data_ptr<__half> links but dies at load
+  // with an undefined symbol. vaq_rows_sm70.cu already does it this way.
+  vaq_decode_kernel<<<blocks, threads, 0, stream>>>(
+      args, reinterpret_cast<__half*>(out.data_ptr<at::Half>()));
   AT_CUDA_CHECK(cudaGetLastError());
 
   // Fail closed. A curve index outside the table would otherwise have been
