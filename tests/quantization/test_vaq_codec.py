@@ -24,6 +24,7 @@ import numpy as np
 import pytest
 import torch
 
+import vllm.model_executor.layers.vaq as vaq_module
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -55,15 +56,14 @@ from vllm.model_executor.layers.vaq import (
     json_sha,
     load_sidecar,
     load_vaq_manifest,
-    packed_tensor_names,
     pack_blob,
-    unpack_blob,
+    packed_tensor_names,
     unpack_bits,
+    unpack_blob,
     unpack_fixed,
     validate_sidecar,
     wrap_weights_iterator,
 )
-import vllm.model_executor.layers.vaq as vaq_module
 
 HERE = os.path.dirname(__file__)
 DATA = os.path.join(HERE, "data", "vaq")
@@ -1154,8 +1154,10 @@ def test_resident_device_path_is_gated_on_dtype_and_chunking():
 # slicing a packed tensor, which is what tensor parallelism has to do
 # ---------------------------------------------------------------------------
 
-from vllm.model_executor.layers.vaq_resident import _row_offsets  # noqa: E402
-from vllm.model_executor.layers.vaq_resident import slice_packed  # noqa: E402
+from vllm.model_executor.layers.vaq_resident import (
+    _row_offsets,  # noqa: E402
+    slice_packed,  # noqa: E402
+)
 
 
 def _sliced_resident(name: str, r0: int, r1: int) -> VaqResident:
@@ -2490,24 +2492,37 @@ class _FakeRowLinear(RowParallelLinear):
 def _fake_qkv(
     tp_size: int,
     tp_rank: int,
-    num_kv_heads: int,
-    num_kv_head_replicas: int,
+    total_num_heads: int,
+    total_num_kv_heads: int,
     head_size: int,
 ) -> QKVParallelLinear:
     """A ``QKVParallelLinear`` with the head geometry ``__init__`` would have set.
 
-    ``QKVParallelLinear`` derives ``num_kv_heads`` and ``num_kv_head_replicas``
-    from the head count and the world size, and it is those two that decide
-    whether a rank's KV rows are a division or a whole replicated head.
+    Derives ``num_kv_heads``, ``num_kv_head_replicas`` and
+    ``output_partition_sizes`` from the head counts and the world size the way
+    the real constructor does, rather than being handed them. It is those
+    quantities that decide whether a rank's KV rows are a division or a whole
+    replicated head, and a fixture that asserted them by hand would only be
+    testing my reading of ``linear.py``.
     """
     layer = object.__new__(QKVParallelLinear)
     torch.nn.Module.__init__(layer)
     layer.tp_size = tp_size
     layer.tp_rank = tp_rank
-    layer.num_kv_heads = num_kv_heads
-    layer.num_kv_head_replicas = num_kv_head_replicas
     layer.head_size = head_size
     layer.v_head_size = head_size
+    if tp_size >= total_num_kv_heads:
+        layer.num_kv_heads = 1
+        layer.num_kv_head_replicas = tp_size // total_num_kv_heads
+    else:
+        layer.num_kv_heads = total_num_kv_heads // tp_size
+        layer.num_kv_head_replicas = 1
+    num_heads = total_num_heads // tp_size
+    layer.output_partition_sizes = [
+        num_heads * head_size,
+        layer.num_kv_heads * head_size,
+        layer.num_kv_heads * layer.v_head_size,
+    ]
     return layer
 
 
@@ -2672,7 +2687,6 @@ def test_packing_keeps_the_weight_smaller_than_the_weight():
 # precut checkpoints: each expert stored as its own weight, not in a fused bank
 # ---------------------------------------------------------------------------
 
-from vllm.model_executor.layers.vaq import json_sha  # noqa: E402
 from vllm.model_executor.model_loader.ep_weight_filter import (  # noqa: E402
     should_skip_weight,
 )
@@ -3064,6 +3078,7 @@ def test_the_footprint_is_cached_and_survives_a_worker_round_trip():
     with set_current_vllm_config(_parallel_config(4)):
         assert revived.pending_device_weight_bytes() == first
 
+
 # --------------------------------------------------------------------------------------
 # Which rows of a checkpoint tensor a rank owns
 # --------------------------------------------------------------------------------------
@@ -3090,7 +3105,7 @@ def test_a_replicated_kv_head_is_taken_whole(rank, kv_band):
     3584.
     """
     layer = _fake_qkv(
-        tp_size=4, tp_rank=rank, num_kv_heads=1, num_kv_head_replicas=2, head_size=256
+        tp_size=4, tp_rank=rank, total_num_heads=48, total_num_kv_heads=2, head_size=256
     )
     assert _row_shard(layer, 512, "k") == kv_band
     assert _row_shard(layer, 512, "v") == kv_band
@@ -3101,8 +3116,9 @@ def test_a_replicated_kv_head_is_taken_whole(rank, kv_band):
 def test_kv_rows_divide_normally_once_heads_are_not_the_bottleneck():
     """The replicated branch is the exception, not the new rule."""
     layer = _fake_qkv(
-        tp_size=2, tp_rank=1, num_kv_heads=1, num_kv_head_replicas=1, head_size=256
+        tp_size=2, tp_rank=1, total_num_heads=48, total_num_kv_heads=2, head_size=256
     )
+    assert layer.num_kv_head_replicas == 1
     assert _row_shard(layer, 512, "k") == (256, 512)
     assert _row_shard(layer, 12288, "q") == (6144, 12288)
 
@@ -3125,17 +3141,38 @@ def test_a_merged_qkv_concatenates_to_the_width_the_attention_expects():
 
     ``VaqLinearMethod`` keeps merged shards apart and concatenates their outputs,
     so a shard narrowed to the wrong row count shows up as a short tensor at the
-    first ``split`` rather than as an error anywhere near the cause.
+    first ``split`` rather than as an error anywhere near the cause. The fixture
+    is the real relationship in miniature: 12 query heads over 4 ranks, 2 KV
+    heads of 4 rows, so rank 2 shares KV head 1 with rank 3.
     """
     method, layer = _load_packed(
         [ATTN, ATTN, ATTN],
         ["q", "k", "v"],
         _fake_qkv(
-            tp_size=4, tp_rank=2, num_kv_heads=1, num_kv_head_replicas=2, head_size=8
+            tp_size=4, tp_rank=2, total_num_heads=12, total_num_kv_heads=2, head_size=4
         ),
     )
-    # q divides by tp; k and v are one replicated head each, and rank 2 shares
-    # head 1 with rank 3.
-    assert [w.n for w in layer._vaq_weights] == [12, 8, 8]
+    assert layer.output_partition_sizes == [12, 4, 4]
+    assert [w.n for w in layer._vaq_weights] == [12, 4, 4]
     out = method.apply(layer, torch.zeros(3, 2560, dtype=torch.float16))
-    assert out.shape == (3, 28)
+    assert out.shape == (3, 20)
+
+
+def _stunted_qkv() -> QKVParallelLinear:
+    """A QKV layer that asks for a whole KV head while VAQ divides it anyway."""
+    layer = _fake_qkv(
+        tp_size=4, tp_rank=2, total_num_heads=12, total_num_kv_heads=2, head_size=4
+    )
+    layer.output_partition_sizes = [12, 12, 12]
+    return layer
+
+
+def test_a_layer_that_wanted_more_rows_than_vaq_loaded_says_so():
+    """The mismatch is fatal, so it should name itself at load, not at forward.
+
+    This is the guard that would have caught the bug above: the layer publishes
+    the rows it allocated, and handing it a quarter of a replicated KV head
+    against that is caught here instead of 48 layers deep in a first forward.
+    """
+    with pytest.raises(VaqError, match="loaded 20 output rows but the layer holds 36"):
+        _load_packed([ATTN, ATTN, ATTN], ["q", "k", "v"], _stunted_qkv())

@@ -622,6 +622,8 @@ class VaqLinearMethod(LinearMethodBase):
         ]
         layer._vaq_weights = tuple(weights)
 
+        _check_partition_sizes(self.prefix, layer, weights)
+
         packed = sum(w.resident.resident_bytes() for w in weights if w.resident is not None)
         dense = sum(
             w.dense.numel() * w.dense.element_size()
@@ -746,6 +748,31 @@ def _col_shard(layer: torch.nn.Module, k: int) -> tuple[int, int]:
     rank = int(getattr(layer, "tp_rank", 0))
     per = k // tp
     return rank * per, (rank + 1) * per
+
+
+def _check_partition_sizes(
+    prefix: str, layer: torch.nn.Module, weights: list[VaqWeight]
+) -> None:
+    """Insist the rows we took are the rows the layer allocated room for.
+
+    Every parallel linear publishes how many output rows this rank holds, so a
+    sharding rule that disagrees with the layer is detectable here rather than at
+    the first forward, where it surfaces as a ``split_with_sizes`` complaint from
+    whichever module happens to consume the output. Only checked when the shard
+    counts line up: a merged layer that claims some of its shards would otherwise
+    trip this for the wrong reason.
+    """
+    declared = getattr(layer, "output_partition_sizes", None)
+    if declared is None or len(declared) != len(weights):
+        return
+    want = sum(int(n) for n in declared)
+    got = sum(w.n for w in weights)
+    if want != got:
+        raise VaqError(
+            f"{prefix}: this rank loaded {got} output rows but the layer holds "
+            f"{want} ({list(declared)} per shard, {int(layer.tp_size)} ranks). "
+            f"VAQ is sharding this weight differently than the layer does."
+        )
 
 
 def _apply_weight(w: VaqWeight, act: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
