@@ -46,21 +46,32 @@ from typing import Any
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.vaq import (
     DECODE_CHUNK_ITEMS,
+    STREAM_PAD,
     VaqContainer,
     VaqError,
     VaqPayload,
     _decode_chunk_rows,
+    _resolve_row_ops,
     decode_scale,
     unpack_bits,
     unpack_fixed,
 )
 
+logger = init_logger(__name__)
+
 # Rows per pass when building the row offset table. The index stream is unpacked
 # into int64, so an unbounded pass on a fused expert (655,360 rows x 640
 # sub-chunks) would need 3.4 GB of temporaries to derive a 5 MB table.
 OFFSET_CHUNK_ROWS = 4096
+
+# Set False for the rest of the process if the fused row kernel is ever caught
+# disagreeing with the reference below. Mirrors vaq._cuda_decode's policy: a
+# kernel that cannot be trusted is dropped rather than trusted anyway.
+_DEVICE_DECODE_OK = True
+_DEVICE_DECODE_CHECKED = False
 
 
 def _row_offsets(index: torch.Tensor, spec: Any, m: int, k: int):
@@ -109,6 +120,8 @@ class VaqResident:
         "family",
         "name",
         "_total_code_bits",
+        "_pad",
+        "_scale_tab",
     )
 
     def __init__(
@@ -152,6 +165,11 @@ class VaqResident:
                 f"{int(self.codes.numel()) << 3}-bit code stream; the index and "
                 f"code streams disagree"
             )
+        # Built on first device decode, not here: a resident that only ever
+        # decodes on CPU should not pay for padding, and resident_bytes() should
+        # report the payload rather than the slack the kernels need.
+        self._pad: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self._scale_tab: torch.Tensor | None = None
 
     # -- size ------------------------------------------------------------------
 
@@ -192,6 +210,101 @@ class VaqResident:
 
     # -- decode ----------------------------------------------------------------
 
+    def _device_streams(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The three streams, padded once for the kernels' aligned reads.
+
+        Built lazily and cached: padding is 48 bytes, which is nothing, but doing
+        it in ``__init__`` would put it in ``resident_bytes()`` and make the
+        reported footprint depend on whether a device decode has happened yet.
+        """
+        if self._pad is None:
+            self._pad = tuple(
+                torch.cat(
+                    [
+                        t.contiguous(),
+                        torch.zeros(
+                            STREAM_PAD, dtype=torch.uint8, device=t.device
+                        ),
+                    ]
+                )
+                for t in (self.codes, self.index, self.scale)
+            )
+        return self._pad  # type: ignore[return-value]
+
+    def _device_scale_table(self) -> torch.Tensor:
+        """``decode_scale`` over every code, so no exp2 appears in the kernel.
+
+        Keeping the transcendental on this side is what makes bit-exactness
+        achievable at all: the kernel cannot round differently from torch if it
+        never evaluates the function, and it stays correct under a build that
+        enables ``-ftz``, which would otherwise flush VAQ's subnormal levels.
+        """
+        if self._scale_tab is None:
+            codes = torch.arange(
+                1 << self.spec.Q, dtype=torch.long, device=self.codes.device
+            )
+            self._scale_tab = decode_scale(
+                self.base, self.family, codes, self.spec.Q
+            ).to(torch.float32)
+        return self._scale_tab
+
+    def decode_rows_on_device(self, r0: int, r1: int) -> torch.Tensor | None:
+        """Row-range decode through the sm_70 kernels, or None to use torch.
+
+        The first range a process decodes is decoded by both paths and compared,
+        and any disagreement retires the kernel for the rest of the process.
+        Packed residency puts this code on the path that produces the numbers a
+        model is computed from, so it fails closed -- the same bargain
+        ``vaq._cuda_decode`` strikes for the whole-tensor kernel.
+        """
+        global _DEVICE_DECODE_OK, _DEVICE_DECODE_CHECKED
+
+        ops = _resolve_row_ops()
+        if ops is None or not _DEVICE_DECODE_OK:
+            return None
+        if not self.codes.is_cuda or self.codes.device.type != "cuda":
+            return None
+        decode_rows_op, _ = ops
+        spec = self.spec
+        codes, index, scale = self._device_streams()
+        out = decode_rows_op(
+            codes,
+            index,
+            scale,
+            self.row_bits,
+            self.levels.to(torch.float32),
+            self.level_offsets.to(torch.int32),
+            self.widths.to(torch.int32),
+            self._device_scale_table(),
+            self._total_code_bits,
+            self.m,
+            self.k,
+            spec.N,
+            spec.S,
+            spec.K,
+            spec.idx,
+            spec.Q,
+            r0,
+            r1 - r0,
+        )
+        if not _DEVICE_DECODE_CHECKED:
+            _DEVICE_DECODE_CHECKED = True
+            ref = self._decode_rows_torch(r0, r1, torch.float16)
+            if not bool(torch.equal(out, ref)):
+                n = int((out != ref).sum())
+                logger.warning(
+                    "VAQ: the sm70 row decode disagrees with the reference on "
+                    "%d/%d entries of %s; using the torch decoder for the rest "
+                    "of this process",
+                    n,
+                    out.numel(),
+                    self.name,
+                )
+                _DEVICE_DECODE_OK = False
+                return None
+            logger.info("VAQ: sm70 row decode matches the reference decoder")
+        return out
+
     def decode_rows(
         self,
         r0: int,
@@ -199,7 +312,31 @@ class VaqResident:
         out_dtype: torch.dtype = torch.float16,
         chunk_items: int | None = None,
     ) -> torch.Tensor:
-        """Dense ``[r1 - r0, k]`` for rows ``[r0, r1)``. Mirrors ``dequant``.
+        """Dense ``[r1 - r0, k]`` for rows ``[r0, r1)``.
+
+        Uses the fused kernel when the build has it, and the torch decoder
+        otherwise; the two are bit-identical, which is the entire point. An
+        explicit ``chunk_items`` asks for the bounded torch walk and gets it, so a
+        caller testing the chunking behaviour is not silently given the kernel.
+        """
+        if not (0 <= r0 <= r1 <= self.m):
+            raise VaqError(f"row range [{r0}, {r1}) outside [0, {self.m})")
+        if r1 == r0:
+            return torch.empty((0, self.k), dtype=out_dtype, device=self.codes.device)
+        if chunk_items is None and out_dtype == torch.float16:
+            got = self.decode_rows_on_device(r0, r1)
+            if got is not None:
+                return got
+        return self._decode_rows_torch(r0, r1, out_dtype, chunk_items)
+
+    def _decode_rows_torch(
+        self,
+        r0: int,
+        r1: int,
+        out_dtype: torch.dtype = torch.float16,
+        chunk_items: int | None = None,
+    ) -> torch.Tensor:
+        """The reference decoder. Mirrors ``dequant`` term for term.
 
         Walks row chunks for the same reason ``dequant`` does: ``unpack_bits``
         builds one int64 per item, so an unbounded range on a fused expert bank
@@ -208,12 +345,7 @@ class VaqResident:
         ``row_bits`` already maps a row straight to its bit position, so no
         state has to be carried between chunks.
         """
-        if not (0 <= r0 <= r1 <= self.m):
-            raise VaqError(f"row range [{r0}, {r1}) outside [0, {self.m})")
         spec = self.spec
-        if r1 == r0:
-            return torch.empty((0, self.k), dtype=out_dtype, device=self.codes.device)
-
         spr = self.k // spec.N
         bpr = self.k // spec.S
         rows = _decode_chunk_rows(

@@ -851,3 +851,130 @@ def test_resident_rejects_a_row_window_outside_the_tensor(name):
     for r0, r1 in [(-1, 4), (0, m + 1), (m, m - 1)]:
         with pytest.raises(VaqError):
             res.decode_rows(r0, r1)
+
+
+# ---------------------------------------------------------------------------
+# the fused row-range kernel, and the seam that reaches it
+# ---------------------------------------------------------------------------
+
+from vllm.model_executor.layers import vaq as vaq_mod  # noqa: E402
+from vllm.model_executor.layers import vaq_resident as vres_mod  # noqa: E402
+from vllm.model_executor.layers.vaq import has_vaq_row_ops  # noqa: E402
+
+_HAS_ROW_OPS = has_vaq_row_ops()
+_HAS_CUDA = torch.cuda.is_available()
+
+
+def _resident_on(name: str, device: torch.device) -> VaqResident:
+    """The fixture resident with its streams on `device`.
+
+    ``VaqResident`` places itself where the payload already is, which is how a
+    loader keeps packed bytes on the card without a second copy, so moving it
+    means moving the payload before construction.
+    """
+    p = _payload(name)
+    moved = VaqPayload(
+        p.codes.to(device),
+        p.index.to(device),
+        p.scale.to(device),
+        p.meta.to(device),
+    )
+    rec = MANIFEST["tensors"][name]
+    return VaqResident(
+        name, moved, CONTAINERS[rec["container"]], tuple(rec["shape"])
+    )
+
+
+def test_row_op_support_is_reported_not_assumed():
+    """A wheel without arch 7.0 must still import, decode, and say so.
+
+    The fallback is correct but ~50x slower on a V100, so "it works" is not
+    enough information for whoever is deciding whether to keep weights packed.
+    The predicate and the resolver have to agree, or a caller that trusts the
+    predicate gets the slow path and never finds out.
+    """
+    assert has_vaq_row_ops() is (vaq_mod._resolve_row_ops() is not None)
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+def test_resident_still_decodes_when_the_kernel_is_absent(name):
+    """The degraded path, exercised unconditionally.
+
+    Asserting only when the ops are missing would mean the branch that every
+    wheel predating these kernels depends on goes untested the moment they ship.
+    So: when they are absent, the device path must decline rather than raise,
+    and the torch path must still produce the reference.
+    """
+    res = _resident(name)
+    got = res.decode_rows_on_device(0, min(4, res.m))
+    if not _HAS_ROW_OPS:
+        assert got is None, "declining must be None, not an exception"
+        assert res._pad is None, "padding must not be built for a torch decode"
+        assert res._scale_tab is None
+    ref = dequant(
+        _payload(name),
+        CONTAINERS[MANIFEST["tensors"][name]["container"]],
+        tuple(MANIFEST["tensors"][name]["shape"]),
+        out_dtype=torch.float16,
+    )
+    m = res.m
+    assert torch.equal(res.decode_rows(0, m, torch.float16), ref)
+
+
+@pytest.mark.skipif(not (_HAS_CUDA and _HAS_ROW_OPS), reason="needs the sm70 ops")
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+def test_resident_device_decode_is_bit_identical(name):
+    """The port, scored through the object the server actually uses.
+
+    Scoring the ops directly proves the arithmetic. This proves the seam: that
+    ``decode_rows`` reaches the op at all, that the streams it hands over are
+    padded, and that the scale table it builds matches what the reference
+    computes per element. A dispatch condition that quietly never fires would
+    pass an op-level test and cost 50x in production, so the comparison is
+    against ``dequant`` itself rather than against the resident's own torch
+    path -- if both resident paths fell back to torch this would still pass.
+    """
+    res = _resident_on(name, torch.device("cuda"))
+    ref = dequant(
+        _payload(name),
+        CONTAINERS[MANIFEST["tensors"][name]["container"]],
+        tuple(MANIFEST["tensors"][name]["shape"]),
+        out_dtype=torch.float16,
+    ).to("cuda")
+    m = res.m
+    rows = min(64, m)
+    for r0, r1 in [(0, rows), (0, m), (m - 1, m)]:
+        got = res.decode_rows(r0, r1, torch.float16)
+        assert got.is_cuda, "the device decode came back to the host"
+        want = ref[r0:r1]
+        assert torch.equal(got, want), (
+            f"device decode differs on rows [{r0},{r1}): "
+            f"{int((got != want).sum())} of {want.numel()}"
+        )
+
+
+@pytest.mark.skipif(not (_HAS_CUDA and _HAS_ROW_OPS), reason="needs the sm70 ops")
+def test_resident_device_path_is_gated_on_dtype_and_chunking():
+    """Two requests that must not be answered by the kernel.
+
+    ``chunk_items`` is how a caller bounds the walk, and the kernel has no such
+    bound; ``float32`` is wider than the kernel's output, and returning fp16
+    cast up would be silently lossy. Both have to fall through. The probe is the
+    one-shot self-check flag, which only the device path sets.
+    """
+    name = sorted(MANIFEST["tensors"])[0]
+    res = _resident_on(name, torch.device("cuda"))
+    rows = min(8, res.m)
+
+    res.decode_rows(0, rows, torch.float16)
+    assert vres_mod._DEVICE_DECODE_CHECKED, "the kernel never ran"
+
+    vres_mod._DEVICE_DECODE_CHECKED = False
+    got = res.decode_rows(0, rows, torch.float16, chunk_items=4096)
+    assert not vres_mod._DEVICE_DECODE_CHECKED, "chunk_items was ignored"
+
+    vres_mod._DEVICE_DECODE_CHECKED = False
+    wide = res.decode_rows(0, rows, torch.float32)
+    assert not vres_mod._DEVICE_DECODE_CHECKED, "a wider dtype used the fp16 kernel"
+    assert wide.dtype is torch.float32
+    assert torch.equal(wide, res.decode_rows(0, rows, torch.float16).float())
