@@ -1175,8 +1175,19 @@ def wrap_weights_iterator(
     model_dir: str | Path | None,
     out_dtype: torch.dtype = torch.float16,
     packed: bool | None = None,
+    complete: bool = True,
 ) -> Any:
     """Turn a checkpoint iterator's VAQ entries back into dense tensors.
+
+    ``complete`` says whether ``weights`` is the *whole* checkpoint. It is not,
+    for a caller that filters before the tensors are touched: the PLE offload
+    worker passes ``skip_weight=lambda name: not is_offload_weight(name)`` to
+    ``get_all_weights`` precisely so it never reads the 49 GiB it does not need,
+    and VAQ then sees a stream containing nothing but the n-gram table. Both
+    end-of-stream checks are claims about a checkpoint, so on a filtered stream
+    they reported all 788 manifest tensors as never supplied -- in a process that
+    was never meant to see them. The loader knows which it built and passes this;
+    nothing here has to guess.
 
     ``packed`` is the caller's answer to "will a VAQ layer be here to receive a
     byte blob". It is passed, not read from process state, because the process
@@ -1266,6 +1277,11 @@ def wrap_weights_iterator(
                     f"the model should get"
                 )
             yield name, tensor
+        if not complete:
+            # A filtered stream is not evidence about the checkpoint: an entry
+            # whose other streams the filter left out is expected here, not a
+            # fault, and the manifest's other tensors were never in scope.
+            return
         if pending:
             raise VaqError(
                 "checkpoint ended with incomplete VAQ entries: "

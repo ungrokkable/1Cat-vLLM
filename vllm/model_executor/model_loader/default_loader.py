@@ -379,6 +379,7 @@ class DefaultModelLoader(BaseModelLoader):
         source: "Source",
         vaq_dtype: torch.dtype | None = None,
         vaq_packed: bool = False,
+        vaq_complete: bool = True,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -483,12 +484,15 @@ class DefaultModelLoader(BaseModelLoader):
         # and every kernel path below it stay untouched.  Decoding straight to
         # the target dtype matters: rounding a bf16 model's weights through fp16
         # first would impose a second rounding the encoder never accounted for.
-        # No-op unless hf_folder has a vaq.json sidecar.
+        # No-op unless hf_folder has a vaq.json sidecar.  A source that skips
+        # weights cannot claim to be the whole checkpoint no matter what its
+        # caller assumed, so the filter here can only reduce the claim.
         weights_iterator = wrap_vaq_weights_iterator(
             weights_iterator,
             hf_folder,
             out_dtype=vaq_dtype or torch.float16,
             packed=vaq_packed,
+            complete=vaq_complete and source.skip_weight is None,
         )
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
@@ -581,7 +585,12 @@ class DefaultModelLoader(BaseModelLoader):
             getattr(model, "secondary_weights", ()),
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(source, vaq_dtype, vaq_packed)
+            # A secondary source is extra files, not the checkpoint: it cannot
+            # speak for the manifest's other tensors, so it must not run VAQ's
+            # completeness check even though it is unfiltered.
+            yield from self._get_weights_iterator(
+                source, vaq_dtype, vaq_packed, vaq_complete=False
+            )
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(

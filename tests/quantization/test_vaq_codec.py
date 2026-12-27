@@ -650,6 +650,40 @@ def test_iterator_fails_closed_on_a_missing_stream():
         list(wrap_weights_iterator(entries, DATA))
 
 
+def test_a_filtered_stream_makes_no_claim_about_the_checkpoint():
+    """A caller that filters before touching the tensors is not loading a model.
+
+    The PLE offload worker asks ``get_all_weights`` for the n-gram table and
+    nothing else, so that 49 GiB is never read. VAQ used to treat that stream as
+    a whole checkpoint and reported all 788 manifest tensors as never supplied,
+    which killed the boot in a process that was never meant to see them. Under
+    ``complete=False`` neither end-of-stream check applies -- not the missing
+    manifest tensors, and not an entry whose sibling streams the filter dropped.
+    """
+    foreign = [("ple.ngram_embedding.weight", torch.ones(4, 4))]
+    assert dict(wrap_weights_iterator(foreign, DATA, complete=False)) == dict(foreign)
+
+    partial = [e for e in _coded_entries() if not e[0].endswith(".vaq_scale")]
+    out = dict(wrap_weights_iterator(partial + foreign, DATA, complete=False))
+    assert "ple.ngram_embedding.weight" in out
+    assert not any(n in out for n in EXPECTED), "a half entry must not be emitted"
+
+
+def test_an_unfiltered_stream_still_reports_what_it_never_saw():
+    """The same content with no filter must still fail.
+
+    Without this, a guard that simply never checked would pass the test above.
+    Dropping one whole entry is the shape of a real checkpoint/manifest mismatch,
+    and it is exactly what the completeness check exists to catch.
+    """
+    victim = next(n for n in EXPECTED)
+    entries = [e for e in _coded_entries() if not e[0].startswith(f"{victim}.")]
+    with pytest.raises(VaqError, match="never supplied"):
+        list(wrap_weights_iterator(entries, DATA))
+    # ...and the identical stream is acceptable once it is declared partial.
+    dict(wrap_weights_iterator(entries, DATA, complete=False))
+
+
 def test_iterator_fails_closed_on_a_duplicate_stream():
     entries = _coded_entries()
     victim = next(n for n, _ in entries if n.endswith(".vaq_codes"))
