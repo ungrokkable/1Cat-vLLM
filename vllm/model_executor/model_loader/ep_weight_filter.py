@@ -16,6 +16,15 @@ import regex as re
 # tensor is loaded and sliced later by FusedMoE.weight_loader.
 _EXPERT_ID_RE = re.compile(r"\.experts\.(\d+)\.")
 
+# VAQ stores one weight as four opaque byte streams instead of a ".weight"
+# tensor, and the streams *are* the weight: there is no separate fp8/fp4 copy
+# they annotate.  They have to be counted as weight bytes or a rank reads all
+# 512 experts' streams off disk to keep a quarter of them.  The caveat in
+# should_skip_weight about scale tensors is about *activation* scales, which a
+# backend may need globally; a VAQ scale stream is a per-expert *weight*
+# stream and only its owner ever decodes it.
+_VAQ_STREAM_SUFFIXES = (".vaq_codes", ".vaq_index", ".vaq_scale", ".vaq_meta")
+
 
 def parse_expert_id(weight_name: str) -> int | None:
     """Return the expert id embedded in *weight_name*, or ``None`` if it is
@@ -76,6 +85,9 @@ def should_skip_weight(
     # Only skip heavy weight tensors, never scale/metadata tensors.
     # Scale tensors are tiny and some backends need them from ALL experts
     # (e.g. FlashInfer NVFP4 computes a global max of activation scales).
-    if not weight_name.endswith(".weight"):
+    # VAQ's four streams are the exception: they are the weight itself, and
+    # they are what a precut checkpoint is made of, so skipping them is the
+    # entire point of filtering a VAQ load.
+    if not weight_name.endswith((".weight", *_VAQ_STREAM_SUFFIXES)):
         return False
     return eid not in local_expert_ids

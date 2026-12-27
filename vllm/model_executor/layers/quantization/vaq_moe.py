@@ -50,6 +50,7 @@ from vllm.model_executor.layers.vaq import (
     SIDECAR_NAME,
     VaqError,
     is_vaq_blob,
+    read_blob_header,
     unpack_blob,
 )
 from vllm.model_executor.layers.vaq_resident import VaqResident
@@ -81,6 +82,11 @@ logger = logging.getLogger(__name__)
 # Which bank a shard id belongs to. ``w1`` and ``w3`` are halves of one tensor.
 _GATE_UP_SHARDS = frozenset({"w1", "w3"})
 _DOWN_SHARDS = frozenset({"w2"})
+
+# A precut checkpoint stores the two halves as separate weights, so the shard id
+# is what distinguishes them -- the rewritten ``weight_name`` the loader is
+# handed is the same ``w13_weight`` for both.
+_SHARD_BANK = {"w1": "gate", "w3": "up", "w2": "down"}
 
 # Device memory, reported from inside the load.
 #
@@ -189,6 +195,10 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         # Indexed by *local* expert id; filled by process_weights_after_loading.
         self._w13: list[VaqResident] = []
         self._w2: list[VaqResident] = []
+        # A precut checkpoint stores gate and up as two separate weights, so the
+        # w13 half of an expert is two residents rather than one. None whenever
+        # the checkpoint shipped a fused rank-3 bank, which is the common case.
+        self._w13_up: list[VaqResident] | None = None
         self._local_to_global: torch.Tensor | None = None
         self._global_to_local: torch.Tensor | None = None
         self._shape13: tuple[int, int] = (0, 0)
@@ -257,10 +267,14 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         # key -> (cpu residents, shape). Cut on arrival, not at
         # process_weights_after_loading: see _make_weight_loader.
         layer._vaq_banks: dict[str, tuple[list[VaqResident], tuple[int, int]]] = {}
+        # Per-expert arrivals, from a precut checkpoint: (bank, local expert id)
+        # -> resident, where bank is "gate", "up" or "down". A fused bank fills
+        # `_vaq_banks` instead and this stays empty.
+        layer._vaq_experts: dict[tuple[str, int], VaqResident] = {}
         # Identity of the blobs already taken, keyed by the stream they arrived on.
         # The cut result shares nothing with its source, so the raw blob cannot be
         # recognised again once the cut has replaced it.
-        layer._vaq_seen: dict[str, tuple[int, int]] = {}
+        layer._vaq_seen: dict[Any, tuple[int, int]] = {}
 
         keep = {k: v for k, v in extra_weight_attrs.items() if k != "weight_loader"}
         for pname in ("w13_weight", "w2_weight"):
@@ -305,14 +319,14 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
             expert_id: int = 0,
             return_success: bool = False,
         ) -> Any:
-            del param, expert_id
+            del param
             if not is_vaq_blob(loaded_weight):
                 raise VaqError(
                     f"{self.prefix}: claimed as a packed VAQ expert block but the "
                     f"checkpoint offered a dense {tuple(loaded_weight.shape)} "
                     f"tensor for {weight_name!r} (shard {shard_id!r}). The claim is "
                     f"made on this layer's layer-relative name matching the owner "
-                    f"of a rank-3 entry in {SIDECAR_NAME}; either that is matching "
+                    f"of an expert entry in {SIDECAR_NAME}; either that is matching "
                     f"something it should not, or the checkpoint is not packed."
                 )
             if shard_id in _GATE_UP_SHARDS:
@@ -323,6 +337,22 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
                 raise VaqError(
                     f"{self.prefix}: VAQ expert banks arrive as shards w1/w3/w2, "
                     f"not {shard_id!r}"
+                )
+            # The blob says which layout it is, so both checkpoint shapes load
+            # from one build: rank 3 is a fused bank, rank 2 is one expert's
+            # weight, which is what a precut checkpoint stores. The header only,
+            # because reading the blob proper would copy the streams just to
+            # count them.
+            rank = len(read_blob_header(loaded_weight)["shape"])
+            if rank == 2:
+                return self._take_expert(
+                    layer, loaded_weight, key, shard_id, expert_id, return_success
+                )
+            if rank != 3:
+                raise VaqError(
+                    f"{self.prefix}: a VAQ expert weight arrived packed at rank "
+                    f"{rank}. Only 3 (a fused bank) and 2 (one expert) mean "
+                    f"anything here."
                 )
             seen = layer._vaq_seen.get(key)
             here = (loaded_weight.data_ptr(), loaded_weight.numel())
@@ -352,6 +382,68 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
             return True if return_success else None
 
         return weight_loader
+
+    def _take_expert(
+        self,
+        layer: torch.nn.Module,
+        blob: torch.Tensor,
+        key: str,
+        shard_id: str,
+        expert_id: int,
+        return_success: bool,
+    ) -> Any:
+        """Take one expert's packed weight off the stream.
+
+        A precut checkpoint stores each expert separately, so there is nothing to
+        cut -- the blob is already the resident. What has to be right is which
+        expert it is and which half of ``w13`` it belongs to.
+
+        ``expert_id`` here is the *global* id: ``FusedMoE.load_weights`` reads it
+        out of the checkpoint name, and the mapping is built over all
+        ``num_experts`` entries regardless of how they are later distributed.
+        Translating it through the layer's expert map is what lets a rank ignore
+        the three quarters of the file it was not given -- and with
+        ``--enable-ep-weight-filter`` those streams are never read from disk at
+        all, which is the entire reason the precut layout exists.
+        """
+        bank = _SHARD_BANK[shard_id]
+        seen_key = (bank, expert_id)
+        here = (blob.data_ptr(), blob.numel())
+        if seen_key in layer._vaq_seen:
+            # The fused path can legitimately see the same bytes twice; here a
+            # repeat is the same expert arriving again, and a *different* blob
+            # for one expert id means the mapping and the checkpoint disagree.
+            if layer._vaq_seen[seen_key] != here:
+                raise VaqError(
+                    f"{self.prefix}: two different packed weights arrived for "
+                    f"expert {expert_id} ({bank}). A precut checkpoint names each "
+                    f"expert's weight once."
+                )
+            return True if return_success else None
+
+        local = layer._map_global_expert_id_to_local_expert_id(expert_id)
+        if local < 0:
+            # Not this rank's expert. Recorded so a genuine duplicate is still
+            # recognised, but nothing is kept.
+            layer._vaq_seen[seen_key] = here
+            return True if return_success else None
+
+        name, container_name, shape, payload = unpack_blob(blob)
+        container = self.quant_config.containers.get(container_name)
+        if container is None:
+            raise VaqError(
+                f"{name}: blob names container {container_name!r}, which "
+                f"{SIDECAR_NAME} does not define"
+            )
+        rows, cols = (int(d) for d in shape)
+        layer._vaq_seen[seen_key] = here
+        layer._vaq_experts[(bank, local)] = VaqResident(
+            f"{self.prefix}[{bank}.e{expert_id}]",
+            payload,
+            container,
+            (rows, cols),
+        )
+        return True if return_success else None
 
     # ------------------------------------------------------------------
     # post-load
@@ -421,7 +513,43 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         return [r for r in out if r is not None], (rows_per, cols)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        experts = getattr(layer, "_vaq_experts", None)
         banks = getattr(layer, "_vaq_banks", None)
+        if experts and banks:
+            raise VaqError(
+                f"{self.prefix}: both fused banks {sorted(banks)} and "
+                f"{len(experts)} per-expert weights reached this layer. A "
+                f"checkpoint is one layout or the other; mixing them would leave "
+                f"it undefined which set the forward should read."
+            )
+        if experts:
+            self._post_load_per_expert(layer, experts)
+        else:
+            self._post_load_fused(layer, banks)
+
+    @staticmethod
+    def _to_device(
+        residents: list[VaqResident], device: torch.device
+    ) -> list[VaqResident]:
+        """Move host residents to the card, carrying the offset table with them.
+
+        ``total_code_bits`` has to be passed explicitly: reading it back off a
+        device-resident table costs a host sync per resident, which over 12,544
+        residents is most of a boot.
+        """
+        return [
+            VaqResident(
+                r.name,
+                r.payload.to(device),
+                r.container,
+                r.shape,
+                row_bits=r.row_bits.to(device),
+                total_code_bits=r.total_code_bits,
+            )
+            for r in residents
+        ]
+
+    def _post_load_fused(self, layer: torch.nn.Module, banks: Any) -> None:
         if not banks or set(banks) != {"w13", "w2"}:
             raise VaqError(
                 f"{self.prefix}: claimed as a packed VAQ expert block but "
@@ -452,42 +580,81 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
             _mem_inventory(device, f"{self.prefix}: first MoE layer, before any expert")
 
         try:
-            self._w13 = [
-                VaqResident(
-                    r.name,
-                    r.payload.to(device),
-                    r.container,
-                    r.shape,
-                    row_bits=r.row_bits.to(device),
-                    total_code_bits=r.total_code_bits,
-                )
-                for r in cpu13
-            ]
-            self._w2 = [
-                VaqResident(
-                    r.name,
-                    r.payload.to(device),
-                    r.container,
-                    r.shape,
-                    row_bits=r.row_bits.to(device),
-                    total_code_bits=r.total_code_bits,
-                )
-                for r in cpu2
-            ]
+            self._w13 = self._to_device(cpu13, device)
+            self._w2 = self._to_device(cpu2, device)
         except torch.cuda.OutOfMemoryError:
             # The traceback says where it ran out, which is never where the
             # memory went. Name the holders before the process dies.
             _mem_inventory(device, f"{self.prefix}: device OOM building residents")
             raise
+        self._finish(layer, device, shape13, shape2)
+
+    def _post_load_per_expert(self, layer: torch.nn.Module, experts: Any) -> None:
+        """Assemble per-expert weights into the two banks the forward wants.
+
+        The checkpoint split gate from up because that is what ``FusedMoE``'s
+        expert mapping can name, and so the EP weight filter can skip a non-local
+        expert's bytes before reading them. The forward wants them back together,
+        because ``fused_experts_impl`` takes one ``[2*I, K]`` w1 per expert.
+        """
+        device = layer.w13_weight.device
+        n = self._num_local_experts
+        want13, want2 = self._expected_shapes()
+        half = (want13[0] // 2, want13[1]) if self.moe.is_act_and_mul else want13
+
+        def gather(bank: str, want: tuple[int, int]) -> list[VaqResident]:
+            have = [experts.get((bank, i)) for i in range(n)]
+            missing = [i for i, r in enumerate(have) if r is None]
+            if missing:
+                raise VaqError(
+                    f"{self.prefix}: {len(missing)} of {n} local experts have no "
+                    f"packed {bank!r} weight. Either the checkpoint is not precut "
+                    f"all the way through, or the expert map and the checkpoint "
+                    f"disagree about which experts are here."
+                )
+            wrong = [i for i, r in enumerate(have) if r is not None and r.shape != want]
+            if wrong:
+                raise VaqError(
+                    f"{self.prefix}: {len(wrong)} local experts shipped {bank!r} "
+                    f"as {'x'.join(map(str, have[wrong[0]].shape))} where this "
+                    f"layer needs {'x'.join(map(str, want))}."
+                )
+            return self._to_device([r for r in have if r is not None], device)
+
+        if device.index not in _FIRST_LAYER_SEEN:
+            _FIRST_LAYER_SEEN.add(device.index)
+            _mem_inventory(device, f"{self.prefix}: first MoE layer, before any expert")
+
+        try:
+            gate = gather("gate", half)
+            up = gather("up", half) if self.moe.is_act_and_mul else None
+            down = gather("down", want2)
+        except torch.cuda.OutOfMemoryError:
+            _mem_inventory(device, f"{self.prefix}: device OOM building residents")
+            raise
+        self._w13, self._w13_up, self._w2 = gate, up, down
+        self._finish(layer, device, want13, want2)
+
+    def _finish(
+        self,
+        layer: torch.nn.Module,
+        device: torch.device,
+        shape13: tuple[int, int],
+        shape2: tuple[int, int],
+    ) -> None:
+        """Report the layer and let go of everything the host was holding."""
         self._shape13, self._shape2 = shape13, shape2
         self._build_expert_maps(layer, len(self._w13), device)
 
         # Drop the host copies. Nothing reads them again, and holding them would
         # double the per-layer footprint for the rest of the run.
         layer._vaq_banks = {}
+        layer._vaq_experts = {}
         layer._vaq_seen = {}
 
         mine = sum(r.resident_bytes() for r in self._w13 + self._w2)
+        if self._w13_up is not None:
+            mine += sum(r.resident_bytes() for r in self._w13_up)
         _VAQ_DEVICE_BYTES[device.index] = _VAQ_DEVICE_BYTES.get(device.index, 0) + mine
         logger.info(
             "VAQ %s: %d experts packed, %.2f GiB resident "
@@ -617,7 +784,16 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         w1 = torch.empty((n, n13, k13), device=x.device, dtype=x.dtype)
         w2 = torch.empty((n, n2, k2), device=x.device, dtype=x.dtype)
         for slot, expert in enumerate(active.tolist()):
-            w1[slot].copy_(self._w13[expert].decode(x.dtype))
+            gate = self._w13[expert].decode(x.dtype)
+            if self._w13_up is None:
+                w1[slot].copy_(gate)
+            else:
+                # A precut checkpoint stores gate and up apart, so the [gate; up]
+                # layout the kernel wants is assembled here rather than at load --
+                # concatenating the two packed streams is not available, since a
+                # neighbour's scale bits would straddle the join.
+                w1[slot, : gate.shape[0]].copy_(gate)
+                w1[slot, gate.shape[0]:].copy_(self._w13_up[expert].decode(x.dtype))
             w2[slot].copy_(self._w2[expert].decode(x.dtype))
 
         g = int(layer.global_num_experts)

@@ -486,13 +486,20 @@ class DefaultModelLoader(BaseModelLoader):
         # first would impose a second rounding the encoder never accounted for.
         # No-op unless hf_folder has a vaq.json sidecar.  A source that skips
         # weights cannot claim to be the whole checkpoint no matter what its
-        # caller assumed, so the filter here can only reduce the claim.
+        # caller assumed, so the filter here can only reduce the claim.  The EP
+        # weight filter is a second way that happens: it drops non-local experts'
+        # streams inside the iterator being wrapped, and with a precut VAQ
+        # checkpoint those streams are most of the manifest.
         weights_iterator = wrap_vaq_weights_iterator(
             weights_iterator,
             hf_folder,
             out_dtype=vaq_dtype or torch.float16,
             packed=vaq_packed,
-            complete=vaq_complete and source.skip_weight is None,
+            complete=(
+                vaq_complete
+                and source.skip_weight is None
+                and self.local_expert_ids is None
+            ),
         )
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)

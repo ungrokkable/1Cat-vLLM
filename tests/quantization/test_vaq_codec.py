@@ -2628,3 +2628,260 @@ def test_packing_keeps_the_weight_smaller_than_the_weight():
     assert weight.resident.resident_bytes() < weight.resident.dense_bytes()
     assert layer.weight.numel() == 0
 
+
+# ---------------------------------------------------------------------------
+# precut checkpoints: each expert stored as its own weight, not in a fused bank
+# ---------------------------------------------------------------------------
+
+from vllm.model_executor.layers.vaq import json_sha  # noqa: E402
+from vllm.model_executor.model_loader.ep_weight_filter import (  # noqa: E402
+    should_skip_weight,
+)
+
+PRECUT_BANKS = ("gate_proj", "up_proj", "down_proj")
+
+
+def _precut_config() -> VaqConfig:
+    """The fixture sidecar written the way a precut checkpoint looks.
+
+    Three per-expert rank-2 entries per expert under ``fixture.mlp.experts``,
+    which is the naming ``FusedMoE.make_expert_params_mapping`` matches. The seal
+    is recomputed because ``from_config`` verifies it -- a config built from a
+    manifest with a stale seal would test the seal, not the claiming rule.
+    """
+    doc = _read_json(SIDECAR)
+    rec = doc["tensors"][EXPERT]
+    for g in range(2):
+        for bank in PRECUT_BANKS:
+            doc["tensors"][f"fixture.mlp.experts.{g}.{bank}.weight"] = dict(rec)
+    doc.pop("sha256", None)
+    doc["sha256"] = json_sha(doc)
+    config = VaqConfig.from_config(doc)
+    config.packed = True
+    return config
+
+
+def test_a_precut_manifest_claims_the_expert_block_not_its_experts():
+    """Per-expert names belong to the ``FusedMoE``, and to no linear.
+
+    Their owner is ``fixture.mlp.experts.0``, which is not a module that ever
+    gets constructed, so matching them the way rank-2 names are normally matched
+    claims nothing while leaving the block at ``fixture.mlp.experts`` unclaimed.
+    The result is not an error -- it is a model whose experts kept their
+    initial weights, which still produces fluent text.
+    """
+    config = _precut_config()
+    assert "fixture.mlp.experts" in config._moe_owners
+    # They must leave the linear claim set entirely, or a merged linear under
+    # `mlp` could be claimed by an expert's weight name.
+    assert not [n for n in config._packed_names if ".experts." in n]
+    assert "fixture.mlp.experts.0" not in config._packed_owners
+
+    got = config.get_quant_method(
+        _fake_moe(), "model.language_model.layers.7.fixture.mlp.experts"
+    )
+    assert isinstance(got, VaqFusedMoEMethod)
+    merged = object.__new__(MergedColumnParallelLinear)
+    assert isinstance(
+        config.get_quant_method(merged, "layers.7.fixture.mlp.experts.0"),
+        UnquantizedLinearMethod,
+    )
+    # The fused layout still claims from the same build, so an unconverted
+    # checkpoint keeps loading.
+    assert "fixture.expert" in config._packed_owners
+
+
+@pytest.mark.parametrize(
+    "name, skip",
+    [
+        # A non-local expert's weight, and each of its four streams.
+        ("mlp.experts.1.gate_proj.weight", True),
+        ("mlp.experts.1.gate_proj.vaq_codes", True),
+        ("mlp.experts.1.gate_proj.vaq_index", True),
+        ("mlp.experts.1.down_proj.vaq_scale", True),
+        ("mlp.experts.1.down_proj.vaq_meta", True),
+        # Local, so kept.
+        ("mlp.experts.0.gate_proj.vaq_codes", False),
+        ("mlp.experts.2.down_proj.vaq_scale", False),
+        # Not an expert weight at all.
+        ("mlp.gate.vaq_codes", False),
+        ("shared_expert.gate_proj.vaq_codes", False),
+        # The rule the streams are an exception to, still intact: a non-weight
+        # tensor of a non-local expert is not skipped, because some backends
+        # read activation scales from every expert.
+        ("mlp.experts.1.gate_proj.weight_scale", False),
+    ],
+)
+def test_the_ep_weight_filter_skips_a_non_local_experts_vaq_streams(name, skip):
+    """Without this, a precut checkpoint buys nothing.
+
+    The filter is what stops a rank reading all 512 experts' bytes off disk to
+    keep a quarter of them, and it refuses to skip anything not named
+    ``.weight``. VAQ's weight bytes are four streams that are not named
+    ``.weight``, so the filter passed over every one of them.
+    """
+    assert should_skip_weight(name, {0, 2}) is skip
+
+
+def _precut_layer(keep: list[int], n_total: int, n_local: int, half: int):
+    layer = _FakeMoELayer(keep, n_total)
+    method = _moe_method(n_local)
+    method.create_weights(
+        layer,
+        num_experts=n_local,
+        hidden_size=2560,
+        intermediate_size_per_partition=half,
+        params_dtype=torch.float16,
+        weight_loader=lambda *a, **k: pytest.fail("the default loader ran"),
+    )
+    return method, layer
+
+
+def _half_blobs(rec, n_experts, per, half, cols):
+    """Every expert's gate and up half, as blobs, plus the uncut bank."""
+    cont = CONTAINERS[rec["container"]]
+    whole = VaqResident(EXPERT, _payload(EXPERT), cont, (n_experts, per, cols))
+    blobs = {}
+    for g in range(n_experts):
+        for shard, part in (("w1", 0), ("w3", 1)):
+            r0 = g * per + part * half
+            sub = whole.slice(r0, r0 + half)
+            blobs[(g, shard)] = pack_blob(
+                f"fixture.mlp.experts.{g}.gate_proj.weight",
+                rec["container"],
+                (half, cols),
+                sub.payload,
+            )
+    return whole, blobs
+
+
+def test_per_expert_weights_reach_the_same_residents_a_fused_bank_would():
+    """The precut load, checked against the fused load it replaces.
+
+    Two mistakes here are invisible to any shape check. ``expert_id`` on a
+    per-expert arrival is the *global* id, so a loader that forgot to translate
+    it would file expert 5's weights in local slot 5. And gate and up arrive as
+    ``w1`` and ``w3`` carrying *different* bytes, where a fused bank arrives as
+    ``w1`` and ``w3`` carrying the same bytes -- so the duplicate guard that
+    makes the fused case work drops every ``up_proj`` in the model unless it is
+    keyed per expert. The expert map deliberately has holes, because that is what
+    an EP rank's map looks like.
+    """
+    rec = MANIFEST["tensors"][EXPERT]
+    rows, cols = rec["shape"]
+    n_experts, per, half = 4, rows // 4, rows // 8
+    keep = [0, 2]
+    _method, layer = _precut_layer(keep, n_experts, len(keep), half)
+    whole, blobs = _half_blobs(rec, n_experts, per, half, cols)
+
+    for g in range(n_experts):
+        for shard in ("w1", "w3"):
+            assert layer.w13_weight.weight_loader(
+                param=layer.w13_weight,
+                loaded_weight=blobs[(g, shard)].unsqueeze(0).unbind()[0],
+                weight_name="mlp.experts.w13_weight",
+                shard_id=shard,
+                expert_id=g,
+                return_success=True,
+            )
+
+    # Expert 1 is not this rank's, so it is absent; the other three are here,
+    # both halves each, filed by *local* id.
+    assert set(layer._vaq_experts) == {
+        ("gate", 0), ("up", 0), ("gate", 1), ("up", 1)
+    }
+    for slot, g in enumerate(keep):
+        assert torch.equal(
+            layer._vaq_experts[("gate", slot)].decode(torch.float16),
+            whole.decode_rows(g * per, g * per + half),
+        ), f"expert {g}'s gate half landed in slot {slot} wrongly"
+        assert torch.equal(
+            layer._vaq_experts[("up", slot)].decode(torch.float16),
+            whole.decode_rows(g * per + half, (g + 1) * per),
+        ), f"expert {g}'s up half landed in slot {slot} wrongly"
+
+    # The same blob arriving again is the loader's unbind handing over the same
+    # bytes, and changes nothing.
+    assert layer.w13_weight.weight_loader(
+        param=layer.w13_weight,
+        loaded_weight=blobs[(0, "w3")].unsqueeze(0).unbind()[0],
+        weight_name="mlp.experts.w13_weight",
+        shard_id="w3",
+        expert_id=0,
+        return_success=True,
+    )
+    assert len(layer._vaq_experts) == 4
+    # Different bytes for one expert id means the mapping and the checkpoint
+    # disagree about who owns what, which is not something to load through.
+    with pytest.raises(VaqError, match="two different packed weights"):
+        layer.w13_weight.weight_loader(
+            param=layer.w13_weight,
+            loaded_weight=blobs[(2, "w1")].unsqueeze(0).unbind()[0],
+            weight_name="mlp.experts.w13_weight",
+            shard_id="w1",
+            expert_id=0,
+            return_success=True,
+        )
+
+
+def test_a_precut_step_reassembles_gate_and_up_into_one_w1(monkeypatch):
+    """``apply`` puts the two halves back where the kernel reads them.
+
+    The checkpoint splits gate from up because that is what the expert mapping
+    can name and what the EP filter can skip; ``fused_experts_impl`` wants one
+    ``[2I, K]`` w1 per expert. The join is the new code, and putting the halves
+    the wrong way round is a SwiGLU applied to the wrong half of the expert --
+    which changes every number without changing any shape.
+    """
+    from vllm.model_executor.layers.fused_moe import fused_moe as fmoe
+
+    rec = MANIFEST["tensors"][EXPERT]
+    rows, cols = rec["shape"]
+    n_experts, per, half = 4, rows // 4, rows // 8
+    keep = [1, 3]
+    method, layer = _precut_layer(keep, n_experts, len(keep), half)
+    whole, blobs = _half_blobs(rec, n_experts, per, half, cols)
+    for g in range(n_experts):
+        for shard in ("w1", "w3"):
+            layer.w13_weight.weight_loader(
+                param=layer.w13_weight,
+                loaded_weight=blobs[(g, shard)].unsqueeze(0).unbind()[0],
+                weight_name="mlp.experts.w13_weight",
+                shard_id=shard,
+                expert_id=g,
+                return_success=True,
+            )
+
+    method._w13 = [layer._vaq_experts[("gate", i)] for i in range(len(keep))]
+    method._w13_up = [layer._vaq_experts[("up", i)] for i in range(len(keep))]
+    # w2 is not what this test is about; the gate residents stand in for it so
+    # the scratch it fills is the size the decode actually produces.
+    method._w2 = method._w13
+    method._shape13, method._shape2 = (per, cols), (half, cols)
+    method._build_expert_maps(layer, len(keep), torch.device("cpu"))
+
+    seen = {}
+
+    def fake_impl(*, hidden_states, w1, w2, topk_weights, topk_ids, activation,
+                  apply_router_weight_on_input, global_num_experts, expert_map):
+        seen["w1"] = w1.clone()
+        return torch.zeros_like(hidden_states)
+
+    monkeypatch.setattr(fmoe, "fused_experts_impl", fake_impl)
+    x = torch.zeros(2, cols, dtype=torch.float16)
+    method.apply(
+        layer,
+        x,
+        topk_weights=torch.ones(2, 1, dtype=torch.float32),
+        topk_ids=torch.tensor([[1], [3]], dtype=torch.int64),
+        shared_experts=None,
+        shared_experts_input=None,
+    )
+
+    w1 = seen["w1"]
+    assert w1.shape == (len(keep), per, cols)
+    for slot, g in enumerate(keep):
+        assert torch.equal(
+            w1[slot], whole.decode_rows(g * per, (g + 1) * per, torch.float16)
+        ), f"slot {slot} is not expert {g}'s [gate; up]"
+

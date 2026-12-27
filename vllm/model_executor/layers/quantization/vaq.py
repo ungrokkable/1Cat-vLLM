@@ -116,6 +116,22 @@ def _owner(name: str) -> str:
     return _weight_rel(name).rpartition(".")[0]
 
 
+# A precut checkpoint stores each expert on its own, as
+# ``<block>.experts.<id>.<bank>``. Those entries are rank 2 like any matrix
+# weight, but they belong to a ``FusedMoE`` and not to a linear: their owner is
+# ``mlp.experts.7``, which is not a module that ever exists. Recognising them is
+# what lets the block at ``mlp.experts`` be claimed at all -- without it a precut
+# checkpoint claims nothing and the model comes up with randomly initialised
+# experts, which produce plausible text.
+_EXPERT_NAME = re.compile(r"^(?P<owner>.*\.experts)\.\d+\.[^.]+$")
+
+
+def _expert_bank_owner(name: str) -> str | None:
+    """``mlp.experts.7.gate_proj`` -> ``mlp.experts``; anything else -> ``None``."""
+    m = _EXPERT_NAME.match(_weight_rel(name))
+    return m.group("owner") if m else None
+
+
 def _shard_order(shard_id: Any) -> int:
     """Where a checkpoint tensor sits in its merged module's output.
 
@@ -208,11 +224,16 @@ class VaqConfig(QuantizationConfig):
         # otherwise join the merged-module claim set, where any merged linear
         # under `mlp` could meet it.
         packed = packed_tensor_names(tensors, ranks=(2,))
-        self._packed_names = {_weight_rel(n) for n in packed}
-        self._packed_owners = {_owner(n) for n in packed}
+        # Per-expert entries (a precut checkpoint) belong to the FusedMoE, not
+        # to any linear, so they leave the linear claim set entirely.
+        expert_names = {n for n in packed if _expert_bank_owner(n) is not None}
+        linear_names = packed - expert_names
+        self._packed_names = {_weight_rel(n) for n in linear_names}
+        self._packed_owners = {_owner(n) for n in linear_names}
         self._moe_owners = {
             _owner(n) for n in packed_tensor_names(tensors, ranks=(3,))
         }
+        self._moe_owners |= {_expert_bank_owner(n) for n in expert_names}
         self.packed = request_packed_weights(bool(packed or self._moe_owners))
         # `self.packed` is the copy that matters. The global above only ever
         # covers the process that got here; a TP worker receives this object by
@@ -297,9 +318,10 @@ class VaqConfig(QuantizationConfig):
         checkpoint's router gate is 512x2560, exactly its ``k_proj``.
 
         A ``FusedMoE`` is matched by its own layer-relative name against the
-        owners of the rank-3 banks, which is ``mlp.experts`` for a Qwen-style
-        block. It is tested before the linear branch because ``FusedMoE`` is not a
-        ``LinearBase``, and the two claim sets are disjoint by rank.
+        owners of the expert banks -- the rank-3 fused ones and, in a precut
+        checkpoint, the per-expert rank-2 ones -- which is ``mlp.experts`` for a
+        Qwen-style block. It is tested before the linear branch because ``FusedMoE``
+        is not a ``LinearBase``, and the two claim sets are disjoint.
 
         An unclaimed *linear* still has to be given a method: :class:`LinearBase`
         raises rather than defaulting when a quant config declines it, so
