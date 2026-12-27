@@ -59,6 +59,16 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.quantization.vaq import VaqConfig
 
+
+def _stream_is_capturing(x: torch.Tensor) -> bool:
+    """Whether this tensor's stream is mid CUDA-graph capture.
+
+    Gated on the tensor being on the device, because torch asserts CUDA is
+    available rather than answering "no", and the CPU tests and any CPU-side
+    decode have to be able to ask.
+    """
+    return bool(x.is_cuda and torch.cuda.is_current_stream_capturing())
+
 logger = logging.getLogger(__name__)
 
 # Which bank a shard id belongs to. ``w1`` and ``w3`` are halves of one tensor.
@@ -346,6 +356,21 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
                 f"{self.prefix}: forward before the expert banks were cut"
             )
         del shared_experts, shared_experts_input
+
+        # Which experts to decode is a property of the tokens in this step, so
+        # the count is only knowable on the host and the scratch is a different
+        # size every call. Both are fatal inside a capture, and the failure
+        # torch reports for them is a corrupt graph or a silent wrong answer
+        # rather than something anyone would trace back to here. Saying so now
+        # costs nothing and turns a week of debugging into one line.
+        if _stream_is_capturing(x):
+            raise VaqError(
+                f"{self.prefix}: the VAQ routed-expert path cannot run inside a "
+                f"CUDA graph. It decodes the experts this step was routed to, so "
+                f"the count is read back to the host and the scratch is sized by "
+                f"it. Run with --enforce-eager (or a cudagraph_mode that leaves "
+                f"the MoE region eager)."
+            )
 
         ids = topk_ids.reshape(-1).to(torch.int64)
         local = ids if self._global_to_local is None else self._global_to_local[ids]

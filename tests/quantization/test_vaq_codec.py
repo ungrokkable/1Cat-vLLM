@@ -1881,6 +1881,28 @@ def test_a_fused_moe_step_decodes_and_renumbers_only_the_routed_experts(monkeypa
     assert torch.equal(seen["weights"], topk_weights)
 
 
+def test_the_routed_expert_path_refuses_to_run_inside_a_cuda_graph(monkeypatch):
+    """Which experts to decode depends on this step's tokens, so the count is
+    read back to the host and the scratch is sized by it. A capture cannot
+    survive either, and what torch reports instead is a corrupt graph or a wrong
+    answer -- not anything pointing here. The refusal has to be the loud one.
+    """
+    method, layer, _bank, _per, cols = _routed_method([1, 3], 4)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.vaq_moe._stream_is_capturing",
+        lambda _x: True,
+    )
+    with pytest.raises(VaqError, match="CUDA graph"):
+        method.apply(
+            layer=layer,
+            x=torch.zeros(2, cols, dtype=torch.float16),
+            topk_weights=torch.rand(2, 3, dtype=torch.float32),
+            topk_ids=torch.tensor([[1, 3, 0], [2, 3, 1]], dtype=torch.int64),
+            shared_experts=None,
+            shared_experts_input=None,
+        )
+
+
 def test_a_fused_moe_step_that_routes_here_nowhere_computes_nothing(monkeypatch):
     """A step whose experts are all on another rank must not decode at all.
 
