@@ -972,9 +972,133 @@ def test_resident_device_path_is_gated_on_dtype_and_chunking():
     vres_mod._DEVICE_DECODE_CHECKED = False
     got = res.decode_rows(0, rows, torch.float16, chunk_items=4096)
     assert not vres_mod._DEVICE_DECODE_CHECKED, "chunk_items was ignored"
+    assert torch.equal(got, res.decode_rows(0, rows, torch.float16)), (
+        "the bounded walk and the kernel returned different values"
+    )
 
     vres_mod._DEVICE_DECODE_CHECKED = False
     wide = res.decode_rows(0, rows, torch.float32)
     assert not vres_mod._DEVICE_DECODE_CHECKED, "a wider dtype used the fp16 kernel"
     assert wide.dtype is torch.float32
     assert torch.equal(wide, res.decode_rows(0, rows, torch.float16).float())
+
+
+# ---------------------------------------------------------------------------
+# slicing a packed tensor, which is what tensor parallelism has to do
+# ---------------------------------------------------------------------------
+
+from vllm.model_executor.layers.vaq_resident import _row_offsets  # noqa: E402
+from vllm.model_executor.layers.vaq_resident import slice_packed  # noqa: E402
+
+
+def _sliced_resident(name: str, r0: int, r1: int) -> VaqResident:
+    rec = MANIFEST["tensors"][name]
+    spec = CONTAINERS[rec["container"]].spec
+    sub = slice_packed(
+        _payload(name), spec, rec["shape"][0], rec["shape"][-1], r0, r1
+    )
+    return VaqResident(
+        f"{name}[{r0}:{r1}]",
+        sub,
+        CONTAINERS[rec["container"]],
+        (r1 - r0, rec["shape"][-1]),
+    )
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+@pytest.mark.parametrize("split", [1, 2, 3, 7, 17, None])
+def test_a_packed_slice_decodes_to_the_same_rows(name, split):
+    """The requirement behind sharding, stated where it can actually be checked.
+
+    A rank that owns rows ``[r0, r1)`` must decode exactly what it would have
+    decoded from the unsharded tensor. If the cut were misaligned by a bit the
+    decoded values would still be numbers -- plausible, smooth, and wrong -- and
+    nothing downstream could tell. So the comparison is bit-exact, and the
+    windows include a single row and a row at the end, because a slice starting
+    at bit 0 is the one case that works by accident.
+    """
+    m = MANIFEST["tensors"][name]["shape"][0]
+    full = _resident(name)
+    if split is None:
+        ranges = [(0, m)]
+    else:
+        ranges = [(r0, min(m, r0 + split)) for r0 in range(0, m, split)]
+    for r0, r1 in ranges:
+        sub = _sliced_resident(name, r0, r1)
+        got = sub.decode(torch.float16)
+        want = full.decode_rows(r0, r1, torch.float16)
+        assert got.shape == want.shape, f"{got.shape} vs {want.shape}"
+        assert torch.equal(got, want), (
+            f"slice [{r0},{r1}) differs: "
+            f"{int((got != want).sum())} of {want.numel()}"
+        )
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+def test_a_packed_slice_costs_its_share_of_the_parent(name):
+    """A slice that copied the parent would pass every correctness test above.
+
+    Sharding exists to save VRAM, so the byte count is the claim being made and
+    it has to be asserted rather than assumed. Tolerance is one byte per stream:
+    the ceiling of a bit count is not additive across a cut.
+    """
+    rec = MANIFEST["tensors"][name]
+    spec = CONTAINERS[rec["container"]].spec
+    p = _payload(name)
+    m, k = rec["shape"][0], rec["shape"][-1]
+    spr = k // spec.N
+    bpr = k // spec.S
+    r0, r1 = m // 3, m // 3 + max(1, m // 5)
+    sub = slice_packed(p, spec, m, k, r0, r1)
+
+    row_bits, _ = _row_offsets(p.index, spec, m, k)
+    want_codes = (int(row_bits[r1]) - int(row_bits[r0]) + 7) // 8
+    want_index = ((r1 - r0) * spr * spec.idx + 7) // 8
+    want_scale = ((r1 - r0) * bpr * spec.Q + 7) // 8
+    for label, got, want in [
+        ("codes", int(sub.codes.numel()), want_codes),
+        ("index", int(sub.index.numel()), want_index),
+        ("scale", int(sub.scale.numel()), want_scale),
+    ]:
+        assert abs(got - want) <= 1, f"{label}: slice is {got} bytes, want {want}"
+    if r1 > r0:
+        assert sub.codes.numel() < p.codes.numel(), "the slice copied the parent"
+
+
+@pytest.mark.parametrize("name", sorted(MANIFEST["tensors"]))
+def test_two_halves_partition_the_code_stream(name):
+    """Every bit of the parent belongs to exactly one half.
+
+    A missing bit loses weight data; a duplicated bit means two ranks decode the
+    same codes and a sharded sum silently double-counts. Both are invisible to a
+    per-rank correctness check, which is why this one is about byte counts.
+    """
+    rec = MANIFEST["tensors"][name]
+    spec = CONTAINERS[rec["container"]].spec
+    p = _payload(name)
+    m, k = rec["shape"][0], rec["shape"][-1]
+    mid = m // 2
+    lo = slice_packed(p, spec, m, k, 0, mid)
+    hi = slice_packed(p, spec, m, k, mid, m)
+    for label, a, b, whole in [
+        ("codes", int(lo.codes.numel()), int(hi.codes.numel()),
+         int(p.codes.numel())),
+        ("index", int(lo.index.numel()), int(hi.index.numel()),
+         int(p.index.numel())),
+        ("scale", int(lo.scale.numel()), int(hi.scale.numel()),
+         int(p.scale.numel())),
+    ]:
+        assert a + b - 1 <= whole <= a + b + 1, (
+            f"{label}: {a} + {b} does not partition {whole}"
+        )
+
+
+def test_slicing_rejects_a_range_outside_the_tensor():
+    name = sorted(MANIFEST["tensors"])[0]
+    rec = MANIFEST["tensors"][name]
+    spec = CONTAINERS[rec["container"]].spec
+    p = _payload(name)
+    m, k = rec["shape"][0], rec["shape"][-1]
+    for r0, r1 in [(-1, 2), (0, m + 1), (m, m - 1)]:
+        with pytest.raises(VaqError):
+            slice_packed(p, spec, m, k, r0, r1)

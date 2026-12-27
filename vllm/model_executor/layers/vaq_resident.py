@@ -100,6 +100,102 @@ def _row_offsets(index: torch.Tensor, spec: Any, m: int, k: int):
     return off, int(off[m].item())
 
 
+def _extract_bits(
+    buf: torch.Tensor, b0: int, b1: int
+) -> torch.Tensor:
+    """Bits ``[b0, b1)`` of an LSB-first stream, re-aligned to start at bit 0.
+
+    This is what tensor parallelism needs: a rank owning rows ``[r0, r1)`` must
+    end up holding only those rows' bytes, or sharding saves no VRAM and the
+    whole exercise is pointless. Re-alignment matters as much as the cut -- the
+    decoder starts every stream at bit 0, so a slice that merely offsets into
+    the parent would have to carry the offset everywhere.
+
+    The tail byte is masked rather than left holding whatever followed the
+    range. Unmasked, two ranks slicing the same tensor would disagree on a byte
+    that is never decoded, and any later comparison of packed streams -- for a
+    checksum, or for a re-shard -- would report a difference that is not one.
+    """
+    if buf.dtype != torch.uint8:
+        raise VaqError(f"bit streams are uint8, got {buf.dtype}")
+    if not (0 <= b0 <= b1):
+        raise VaqError(f"bad bit range [{b0}, {b1})")
+    n = b1 - b0
+    if n == 0:
+        return torch.zeros(0, dtype=torch.uint8, device=buf.device)
+    need = (b1 + 7) // 8
+    if buf.numel() < need:
+        raise VaqError(
+            f"stream is {buf.numel()} bytes, {need} needed for bits [{b0}, {b1})"
+        )
+
+    s0 = b0 // 8
+    sh = b0 % 8
+    src = buf[s0:need]
+    if sh == 0:
+        out = src.clone()
+    else:
+        # One byte past the range is read to complete the final shifted byte.
+        # Those bits are beyond b1 and get masked off below, so a zero is as
+        # good as the real value and keeps the slice valid at end-of-stream.
+        nxt = torch.cat(
+            [
+                src[1:],
+                torch.zeros(1, dtype=torch.uint8, device=buf.device),
+            ]
+        )
+        a = src.to(torch.int16)
+        b = nxt.to(torch.int16)
+        out = ((a >> sh) | ((b << (8 - sh)) & 0xFF)).to(torch.uint8)
+
+    out = out[: (n + 7) // 8]
+    spare = out.numel() * 8 - n
+    if spare:
+        # 0xFF with the top `spare` bits cleared. Not torch.ones(): that is the
+        # value 1, and ANDing a whole stream with it leaves every byte's low bit
+        # and nothing else, which decodes to plausible-looking garbage.
+        out[-1] = out[-1] & (0xFF >> spare)
+    return out.contiguous()
+
+
+def slice_packed(
+    payload: VaqPayload,
+    spec: Any,
+    m: int,
+    k: int,
+    r0: int,
+    r1: int,
+) -> VaqPayload:
+    """Rows ``[r0, r1)`` of a packed tensor, still packed.
+
+    The three streams cut at different places. The code stream's row boundaries
+    are irregular because widths vary, so ``row_bits`` is the only thing that
+    knows where they are and has to be derived over the whole tensor first. The
+    index stream is ``idx`` bits per sub-chunk and the scale stream ``Q`` bits
+    per block of ``S`` items, so both land on exact multiples of ``k / N`` and
+    ``k / S`` per row respectively -- conflating the two is easy and produces a
+    scale stream that is too short by the ratio ``S / N``.
+
+    ``meta`` is copied whole. It is five bytes and holds the scale family and
+    base, which describe the tensor's encoding rather than any particular rows.
+    """
+    if not (0 <= r0 <= r1 <= m):
+        raise VaqError(f"row range [{r0}, {r1}) outside [0, {m})")
+    row_bits, _ = _row_offsets(payload.index, spec, m, k)
+    spr = k // spec.N
+    bpr = k // spec.S
+    codes = _extract_bits(
+        payload.codes, int(row_bits[r0]), int(row_bits[r1])
+    )
+    index = _extract_bits(
+        payload.index, r0 * spr * spec.idx, r1 * spr * spec.idx
+    )
+    scale = _extract_bits(
+        payload.scale, r0 * bpr * spec.Q, r1 * bpr * spec.Q
+    )
+    return VaqPayload(codes, index, scale, payload.meta.clone())
+
+
 class VaqResident:
     """One packed weight, resident in its compressed form."""
 
