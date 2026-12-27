@@ -602,6 +602,15 @@ class VaqPayload:
         self.scale = scale.contiguous().to(torch.uint8)
         self.meta = meta.contiguous().to(torch.uint8)
 
+    def to(self, device: Any) -> "VaqPayload":
+        """The same streams on another device. ``meta`` comes along whole."""
+        return VaqPayload(
+            self.codes.to(device),
+            self.index.to(device),
+            self.scale.to(device),
+            self.meta.to(device),
+        )
+
     @property
     def family(self) -> int:
         return int(self.meta[0].item())
@@ -883,6 +892,189 @@ def dequant_many(
 
 
 # --------------------------------------------------------------------------------------
+# packed blobs
+# --------------------------------------------------------------------------------------
+
+BLOB_MAGIC = b"VAQ1"
+BLOB_VERSION = 1
+# magic (4) + version and spare (4) + u32 header length (4). The length cannot
+# live at byte 8 and the header start at byte 8 as well; that off-by-four is the
+# first thing a round-trip test catches and the last thing anyone wants to
+# rediscover from a corrupt checkpoint.
+_BLOB_HEADER = 12
+
+
+def pack_blob(
+    name: str,
+    container: str,
+    shape: tuple[int, ...],
+    payload: VaqPayload,
+) -> torch.Tensor:
+    """The four streams as one 1-D uint8 tensor.
+
+    A packed weight reaches a layer through the ordinary weight loader, which
+    means it has to be a single tensor under one name. Carrying the name, the
+    container and the shape *inside* the blob is what lets the layer identify it
+    without a name map: the model remaps ``model.language_model.`` to ``model.``
+    before a weight ever reaches a parameter, so by then the checkpoint's own
+    name is gone, and the merged modules (``qkv_proj``, ``in_proj_qkvz``) have no
+    checkpoint name at all.
+
+    The header is JSON rather than a struct so that a blob can be read out of a
+    failing load with two lines at a prompt. It costs a couple of hundred bytes
+    on a tensor that is never smaller than a few kilobytes.
+    """
+    lens = [
+        int(payload.codes.numel()),
+        int(payload.index.numel()),
+        int(payload.scale.numel()),
+        int(payload.meta.numel()),
+    ]
+    head = json.dumps(
+        {
+            "v": BLOB_VERSION,
+            "name": name,
+            "container": container,
+            "shape": [int(d) for d in shape],
+            "lens": lens,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    body = [payload.codes, payload.index, payload.scale, payload.meta]
+    out = torch.empty(
+        _BLOB_HEADER + len(head) + sum(lens), dtype=torch.uint8
+    )
+    out[:4] = torch.tensor(list(BLOB_MAGIC), dtype=torch.uint8)
+    out[4] = BLOB_VERSION
+    out[8:12] = torch.tensor(
+        [(len(head) >> (8 * i)) & 0xFF for i in range(4)], dtype=torch.uint8
+    )
+    pos = _BLOB_HEADER
+    out[pos : pos + len(head)] = torch.frombuffer(bytearray(head), dtype=torch.uint8)
+    pos += len(head)
+    for stream, n in zip(body, lens):
+        out[pos : pos + n] = stream.detach().to("cpu", torch.uint8)
+        pos += n
+    return out
+
+
+def _blob_head(blob: torch.Tensor) -> tuple[bytes, int]:
+    """The blob's magic and header length, without parsing the header."""
+    return (
+        bytes(blob[:4].numpy().tobytes()),
+        int.from_bytes(bytes(blob[8:12].numpy().tobytes()), "little"),
+    )
+
+
+def read_blob_header(blob: torch.Tensor) -> dict[str, Any]:
+    """Parse a blob's header, or raise. Does not touch the streams."""
+    if blob.dtype != torch.uint8 or blob.ndim != 1:
+        raise VaqError(
+            f"a VAQ blob is a 1-D uint8 tensor, got {blob.dtype} rank {blob.ndim}"
+        )
+    if blob.numel() < _BLOB_HEADER:
+        raise VaqError(
+            f"a VAQ blob is at least {_BLOB_HEADER} bytes, got {blob.numel()}"
+        )
+    magic, n = _blob_head(blob)
+    if magic != BLOB_MAGIC:
+        raise VaqError("not a VAQ blob: wrong magic")
+    if blob.numel() < _BLOB_HEADER + n:
+        raise VaqError("VAQ blob header is truncated")
+    hdr = json.loads(
+        bytes(blob[_BLOB_HEADER : _BLOB_HEADER + n].numpy().tobytes())
+    )
+    if int(hdr["v"]) != BLOB_VERSION:
+        raise VaqError(f"VAQ blob version {hdr['v']}, this build writes {BLOB_VERSION}")
+    return hdr
+
+
+def unpack_blob(blob: torch.Tensor) -> tuple[str, str, tuple[int, ...], VaqPayload]:
+    """``(name, container, shape, payload)`` out of a blob from :func:`pack_blob`."""
+    hdr = read_blob_header(blob)
+    lens = [int(x) for x in hdr["lens"]]
+    _magic, n = _blob_head(blob)
+    pos = _BLOB_HEADER + n
+    streams = []
+    for ln in lens:
+        streams.append(blob[pos : pos + ln].clone())
+        pos += ln
+    if pos != blob.numel():
+        raise VaqError(
+            f"{hdr['name']}: VAQ blob carries {blob.numel() - pos} trailing bytes"
+        )
+    return (
+        str(hdr["name"]),
+        str(hdr["container"]),
+        tuple(int(d) for d in hdr["shape"]),
+        VaqPayload(*streams),
+    )
+
+
+def is_vaq_blob(tensor: torch.Tensor) -> bool:
+    """Whether this tensor is a blob from :func:`pack_blob`.
+
+    Cheap enough to call on every weight: dtype, rank and four bytes. The
+    weight loader asks this of everything the checkpoint yields.
+    """
+    return (
+        tensor.dtype == torch.uint8
+        and tensor.ndim == 1
+        and tensor.numel() >= _BLOB_HEADER
+        and _blob_head(tensor)[0] == BLOB_MAGIC
+    )
+
+
+_PACKED_REQUESTED = False
+
+
+def request_packed_weights(enabled: bool = True) -> bool:
+    """Ask :func:`wrap_weights_iterator` to hand rank-2 entries on packed.
+
+    Only a :class:`VaqConfig` can ask, because only it knows a layer will be
+    around to receive the result. The weights iterator is installed for *any*
+    load of a directory holding a ``vaq.json``, including one where the operator
+    never passed ``--quantization vaq``; packing there would hand a byte blob to
+    a dense weight loader. So the default is off, and the answer is
+    ``and has_vaq_row_ops()`` -- a build without the kernels cannot compute from
+    codes, and must decode densely exactly as it always did.
+
+    Returns what was actually granted, which is what the config logs.
+    """
+    global _PACKED_REQUESTED
+    _PACKED_REQUESTED = bool(enabled) and has_vaq_row_ops()
+    return _PACKED_REQUESTED
+
+
+def packed_weights_requested() -> bool:
+    return _PACKED_REQUESTED
+
+
+def packed_tensor_names(tensors: dict[str, Any]) -> set[str]:
+    """Which manifest entries stay packed instead of decoding at load time.
+
+    Rank 2, which is the whole of it and is deliberately a rule about the
+    manifest alone rather than about the model: the weights iterator and
+    :class:`VaqConfig` have to agree on this set without talking to each other,
+    and a name the iterator packs that no layer claims -- or the reverse -- is a
+    load that dies in the middle.
+
+    Rank 2 is exactly the set of ordinary matrix weights: attention and
+    linear-attention projections, the hyper-connection mixes, the shared expert.
+    Rank 3 is a fused ``[512, 1280, 2560]`` expert bank, which is 95% of the
+    checkpoint's bytes and needs a ``FusedMoE`` method that does not exist yet.
+    Those keep decoding densely, which is why ``--quantization vaq`` cannot boot
+    the full model until that lands.
+    """
+    return {
+        name
+        for name, info in tensors.items()
+        if isinstance(info, dict) and len(info.get("shape") or ()) == 2
+    }
+
+
+# --------------------------------------------------------------------------------------
 # weight-iterator hook
 # --------------------------------------------------------------------------------------
 
@@ -903,6 +1095,19 @@ def wrap_weights_iterator(
     Everything the manifest does not mention -- and every checkpoint without a
     manifest -- passes straight through untouched.
 
+    Rank-2 entries are handed on *packed*, as a single blob under the
+    checkpoint's own name, rather than decoded here. That is the whole point of
+    the format: decoding at this point would materialise the dense weight, which
+    is what the packed streams exist to avoid. A layer that claims the name
+    (:class:`~vllm.model_executor.layers.quantization.vaq.VaqLinearMethod`) keeps
+    it packed and computes from the codes; anything that does not claim it gets
+    it decoded in place, so the fallback costs nothing and needs no flag.
+
+    Rank-3 entries -- the fused expert banks -- still decode here, because no
+    ``FusedMoE`` method can consume them packed yet. They are 95% of the
+    checkpoint's bytes, so that is also why a full model cannot boot on this
+    path alone.
+
     Decoding here rather than in each layer is deliberate: the model's own
     ``load_weights`` and every existing fp16 kernel keep working, so the format costs
     nothing in the compute path. It also means a VAQ checkpoint cannot half-load: a
@@ -914,6 +1119,7 @@ def wrap_weights_iterator(
         return weights
     manifest, containers = loaded
     wanted = manifest["tensors"]
+    pack = packed_tensor_names(wanted) if packed_weights_requested() else set()
 
     def generate() -> Any:
         pending: dict[str, dict[str, torch.Tensor]] = {}
@@ -931,10 +1137,24 @@ def wrap_weights_iterator(
                     raise VaqError(f"{head}: stream {role} appeared twice")
                 slot[role] = tensor
                 if len(slot) == len(STREAM_SUFFIXES):
-                    yield (
-                        head,
-                        _decode_entry(head, slot, wanted[head], containers, out_dtype),
-                    )
+                    info = wanted[head]
+                    if head in pack:
+                        payload = VaqPayload(
+                            slot["codes"], slot["index"], slot["scale"], slot["meta"]
+                        )
+                        yield head, pack_blob(
+                            head,
+                            str(info["container"]),
+                            tuple(info["shape"]),
+                            payload,
+                        )
+                    else:
+                        yield (
+                            head,
+                            _decode_entry(
+                                head, slot, info, containers, out_dtype
+                            ),
+                        )
                     del pending[head]
                     seen.add(head)
                 continue
@@ -959,7 +1179,13 @@ def wrap_weights_iterator(
                 f"supplied, e.g. {missing[:3]}"
             )
 
-    logger.info("VAQ: decoding %d tensors from %s at load time", len(wanted), model_dir)
+    logger.info(
+        "VAQ: %d tensors from %s (%d kept packed, %d decoded at load)",
+        len(wanted),
+        model_dir,
+        len(pack),
+        len(wanted) - len(pack),
+    )
     return generate()
 
 

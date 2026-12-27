@@ -73,6 +73,17 @@ OFFSET_CHUNK_ROWS = 4096
 _DEVICE_DECODE_OK = True
 _DEVICE_DECODE_CHECKED = False
 
+# The fused GEMV is instantiated per token count, so those counts are fixed by
+# the build rather than chosen here. See vaq_rows_sm70.cu.
+GEMV_TOKEN_COUNTS = (1, 2, 4, 8)
+GEMV_MAX_TOKENS = max(GEMV_TOKEN_COUNTS)
+
+# Retired separately from the row decoder: a GEMV can be wrong for reasons a
+# plain decode is not (accumulator layout, token stride), and losing it should
+# not cost the decode path that is known good.
+_DEVICE_GEMV_OK = True
+_DEVICE_GEMV_CHECKED = False
+
 
 def _row_offsets(index: torch.Tensor, spec: Any, m: int, k: int):
     """Bit position in the code stream at the start of every row.
@@ -327,6 +338,21 @@ class VaqResident:
             )
         return self._pad  # type: ignore[return-value]
 
+    def _device_tables(self) -> tuple[torch.Tensor, ...]:
+        """The four lookup tables, cast to the dtypes the kernels want.
+
+        Cached because ``apply`` reaches for them on every decode step, and a
+        ``.to`` that turns out to be a no-op is still Python on the fastest path
+        in the server.
+        """
+        return (
+            self.row_bits,
+            self.levels.to(torch.float32),
+            self.level_offsets.to(torch.int32),
+            self.widths.to(torch.int32),
+            self._device_scale_table(),
+        )
+
     def _device_scale_table(self) -> torch.Tensor:
         """``decode_scale`` over every code, so no exp2 appears in the kernel.
 
@@ -493,3 +519,96 @@ class VaqResident:
     def decode(self, out_dtype: torch.dtype = torch.float16) -> torch.Tensor:
         """Whole weight as ``[*shape]``. Present for comparison against ``dequant``."""
         return self.decode_rows(0, self.m, out_dtype).view(self.shape)
+
+    # -- compute ---------------------------------------------------------------
+
+    def gemv(self, act: torch.Tensor) -> torch.Tensor | None:
+        """``act @ W.T`` from the codes without ever forming ``W``, or None.
+
+        Returning None is a normal answer, not a failure: it means "use
+        ``decode_rows`` and an ordinary GEMM". The kernel only exists for a few
+        token counts, only runs on CUDA, and is retired for the process the first
+        time it disagrees with the reference -- the same bargain
+        :meth:`decode_rows_on_device` strikes.
+
+        The token count is padded up to one of ``{1, 2, 4, 8}`` rather than
+        refused. Speculative decoding makes a batch of three or five tokens
+        routine, and the alternative -- routing those batches through a full
+        dense decode of the weight -- would make the common case slower than the
+        rare one.
+
+        The one-time check compares against a dense matmul, so it is a tolerance
+        comparison and not the bit-exact one ``decode_rows`` gets: the kernel
+        accumulates in fp32 in its own order, and no reordering of a reduction
+        reproduces torch's. What it does catch is the failure that matters, which
+        is a kernel reading the wrong stream.
+        """
+        global _DEVICE_GEMV_OK, _DEVICE_GEMV_CHECKED
+
+        ops = _resolve_row_ops()
+        if ops is None or not _DEVICE_GEMV_OK:
+            return None
+        gemv_op = ops[1]
+
+        if not self.codes.is_cuda or act.device != self.codes.device:
+            return None
+        m_tokens = int(act.shape[0])
+        if m_tokens == 0 or m_tokens > GEMV_MAX_TOKENS:
+            return None
+        if act.dtype != torch.float16:
+            return None
+
+        pad = 8
+        if m_tokens <= 1:
+            pad = 1
+        elif m_tokens <= 2:
+            pad = 2
+        elif m_tokens <= 4:
+            pad = 4
+        if pad != m_tokens:
+            wide = act.new_zeros((pad, act.shape[1]))
+            wide[:m_tokens] = act
+            act = wide
+        if not act.is_contiguous():
+            act = act.contiguous()
+
+        spec = self.spec
+        codes, index, scale = self._device_streams()
+        out = gemv_op(
+            codes,
+            index,
+            scale,
+            *self._device_tables(),
+            act,
+            self._total_code_bits,
+            self.m,
+            self.k,
+            spec.N,
+            spec.S,
+            spec.K,
+            spec.idx,
+            spec.Q,
+            0,
+            self.m,
+        )
+
+        if not _DEVICE_GEMV_CHECKED:
+            _DEVICE_GEMV_CHECKED = True
+            ref = self.decode_rows(0, self.m, torch.float16).to(torch.float32)
+            ref = act.to(torch.float32) @ ref.T
+            scale_out = ref.abs().amax().clamp_(min=1.0)
+            err = (out - ref).abs().amax()
+            if not bool(torch.isfinite(out).all()) or float(err) > 2e-2 * float(scale_out):
+                logger.warning(
+                    "VAQ: the sm70 GEMV disagrees with a dense matmul on %s "
+                    "(max abs err %.3g vs scale %.3g); using decode + GEMM for "
+                    "the rest of this process",
+                    self.name,
+                    float(err),
+                    float(scale_out),
+                )
+                _DEVICE_GEMV_OK = False
+                return None
+            logger.info("VAQ: sm70 GEMV matches a dense matmul on %s", self.name)
+
+        return out[:m_tokens] if pad != m_tokens else out

@@ -22,13 +22,21 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from torch.nn.parameter import Parameter
 
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    ReplicatedLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.layers.quantization import (
     QUANTIZATION_METHODS,
     get_quantization_config,
 )
-from vllm.model_executor.layers.quantization.vaq import VaqConfig
+from vllm.model_executor.layers.quantization.vaq import (
+    VaqConfig,
+    VaqLinearMethod,
+)
 from vllm.model_executor.layers.vaq import (
     SIDECAR_NAME,
     STREAM_SUFFIXES,
@@ -37,19 +45,45 @@ from vllm.model_executor.layers.vaq import (
     VaqPayload,
     VaqSpec,
     dequant,
+    is_vaq_blob,
     json_sha,
     load_sidecar,
     load_vaq_manifest,
+    packed_tensor_names,
+    pack_blob,
+    unpack_blob,
     unpack_bits,
     unpack_fixed,
     validate_sidecar,
     wrap_weights_iterator,
 )
+import vllm.model_executor.layers.vaq as vaq_module
 
 HERE = os.path.dirname(__file__)
 DATA = os.path.join(HERE, "data", "vaq")
 PAYLOAD = os.path.join(DATA, "vaq-payload.safetensors")
 SIDECAR = os.path.join(DATA, SIDECAR_NAME)
+
+# The fixture's two tensors, by their checkpoint names. The layer prefix a
+# quant config is asked about is the same string without the ``.weight``.
+ATTN = "fixture.attn.in_proj_a.weight"
+EXPERT = "fixture.expert.gate_proj.weight"
+ATTN_LAYER = ATTN[: -len(".weight")]
+EXPERT_LAYER = EXPERT[: -len(".weight")]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_packing_flag(monkeypatch):
+    """`request_packed_weights` sets a process global; tests must not leak it.
+
+    A `VaqConfig` built by one test would otherwise flip every later iterator
+    test from "hand back dense tensors" to "hand back blobs", and which tests
+    break would depend on file order.
+    """
+    monkeypatch.setattr(
+        vaq_module, "_PACKED_REQUESTED", vaq_module.packed_weights_requested()
+    )
+    yield
 
 
 def _read_json(path: str):
@@ -665,18 +699,22 @@ def test_vaq_is_a_registered_quantization_method():
     assert VaqConfig.get_config_filenames() == [SIDECAR_NAME]
 
 
-def test_vaq_config_is_inert_for_every_layer():
-    """Dequantisation happens at load, so no layer gets a quant method.
+def test_vaq_config_is_inert_without_the_row_kernels():
+    """No kernels means no packed layers, and that has to be the default.
 
-    Returning None is what lets the model build unquantized and keep every
-    existing kernel; the whole integration strategy rests on it.
+    A wheel built without arch 7.0, or one predating these kernels, must still
+    load a VAQ checkpoint exactly as it always did: everything decodes densely
+    and every layer keeps its unquantized method. If the claim did not check for
+    the kernels, the weights iterator would hand byte blobs to dense loaders.
     """
-    config = VaqConfig.from_config(_read_json(SIDECAR))
-    linear = torch.nn.Linear(4, 4)
-    linear.weight = Parameter(linear.weight)
-    assert config.get_quant_method(linear, "layers.0.self_attn.q_proj") is None
-    assert config.get_quant_method(torch.nn.LayerNorm(4), "norm") is None
-    assert config.get_quant_method(SimpleNamespace(), "whatever") is None
+    monkey = VaqConfig.from_config(_read_json(SIDECAR))
+    assert monkey.packed is vaq_module.has_vaq_row_ops()
+    if vaq_module.has_vaq_row_ops():
+        pytest.skip("this build has the row kernels; see the claiming tests")
+    linear = object.__new__(ReplicatedLinear)
+    assert monkey.get_quant_method(linear, "fixture.attn.in_proj_a") is None
+    assert monkey.get_quant_method(torch.nn.LayerNorm(4), "norm") is None
+    assert monkey.get_quant_method(SimpleNamespace(), "whatever") is None
 
 
 def test_vaq_config_gates_capability_and_dtype():
@@ -1119,3 +1157,347 @@ def test_slicing_rejects_a_range_outside_the_tensor():
     for r0, r1 in [(-1, 2), (0, m + 1), (m, m - 1)]:
         with pytest.raises(VaqError):
             slice_packed(p, spec, m, k, r0, r1)
+
+
+# ---------------------------------------------------------------------------
+# packed blobs: the four streams as one tensor
+# ---------------------------------------------------------------------------
+
+
+def test_blob_round_trips_all_four_streams():
+    for name in sorted(MANIFEST["tensors"]):
+        rec = MANIFEST["tensors"][name]
+        p = _payload(name)
+        blob = pack_blob(name, rec["container"], tuple(rec["shape"]), p)
+        assert blob.dtype is torch.uint8 and blob.ndim == 1
+
+        got_name, got_container, got_shape, got = unpack_blob(blob)
+        assert (got_name, got_container, got_shape) == (
+            name,
+            rec["container"],
+            tuple(rec["shape"]),
+        )
+        for stream in ("codes", "index", "scale", "meta"):
+            assert torch.equal(getattr(got, stream), getattr(p, stream)), stream
+
+
+def test_a_blob_survives_the_load_path_unchanged():
+    """The claim that makes packing worth anything: it cannot change a number.
+
+    Comparing the decoded blob against the decoded *stream* is the whole
+    correctness argument for the container. Anything that drifted here would
+    silently move every weight in the model.
+    """
+    for name in sorted(MANIFEST["tensors"]):
+        rec = MANIFEST["tensors"][name]
+        shape = tuple(rec["shape"])
+        container = CONTAINERS[rec["container"]]
+        via_blob = dequant(
+            unpack_blob(pack_blob(name, rec["container"], shape, _payload(name)))[3],
+            container,
+            shape,
+        )
+        assert torch.equal(via_blob, dequant(_payload(name), container, shape))
+
+
+def test_blob_is_recognised_and_others_are_not():
+    name = sorted(MANIFEST["tensors"])[0]
+    rec = MANIFEST["tensors"][name]
+    blob = pack_blob(name, rec["container"], tuple(rec["shape"]), _payload(name))
+    assert is_vaq_blob(blob)
+    assert not is_vaq_blob(torch.zeros(64, dtype=torch.float16))
+    assert not is_vaq_blob(torch.zeros(64, dtype=torch.uint8))
+    assert not is_vaq_blob(blob.unsqueeze(0))
+    assert not is_vaq_blob(torch.zeros(2, dtype=torch.uint8))
+    assert not is_vaq_blob(blob.to(torch.int32))
+
+
+def test_blob_rejects_a_corrupt_header():
+    name = sorted(MANIFEST["tensors"])[0]
+    rec = MANIFEST["tensors"][name]
+    blob = pack_blob(name, rec["container"], tuple(rec["shape"]), _payload(name))
+    bad = blob.clone()
+    bad[0] = ord("X")
+    with pytest.raises(VaqError, match="wrong magic"):
+        unpack_blob(bad)
+
+    short = blob[: blob.numel() - 8]
+    with pytest.raises(VaqError, match="trailing bytes"):
+        unpack_blob(short)
+
+    truncated = blob[:15]
+    with pytest.raises(VaqError, match="truncated"):
+        unpack_blob(truncated)
+
+
+def test_packed_tensor_names_selects_rank_two_only():
+    """Rank 3 is the fused expert bank, and nothing can consume it packed yet."""
+    tensors = {
+        "a.q_proj.weight": {"shape": [512, 2560], "container": "attn"},
+        "b.experts.gate_up_proj.weight": {
+            "shape": [512, 1280, 2560],
+            "container": "expert",
+        },
+        "c.norm.weight": {"shape": [2560]},
+    }
+    assert packed_tensor_names(tensors) == {"a.q_proj.weight"}
+
+
+def test_iterator_packs_rank_two_and_the_numbers_do_not_move(monkeypatch):
+    monkeypatch.setattr(vaq_module, "_PACKED_REQUESTED", True)
+    out = dict(wrap_weights_iterator(_coded_entries(), DATA))
+    for name in EXPECTED:
+        assert is_vaq_blob(out[name]), name
+        _, container, shape, payload = unpack_blob(out[name])
+        assert torch.equal(
+            dequant(payload, CONTAINERS[container], shape),
+            dequant(_payload(name), CONTAINERS[container], tuple(
+                MANIFEST["tensors"][name]["shape"])),
+        )
+
+
+def test_iterator_still_decodes_when_packing_was_not_requested():
+    """The default. A stray vaq.json must not change what a loader receives."""
+    assert vaq_module.packed_weights_requested() is False
+    out = dict(wrap_weights_iterator(_coded_entries(), DATA))
+    for name in EXPECTED:
+        assert not is_vaq_blob(out[name])
+        assert out[name].shape == tuple(MANIFEST["tensors"][name]["shape"])
+
+
+# ---------------------------------------------------------------------------
+# claiming: which layers get a VAQ method
+# ---------------------------------------------------------------------------
+
+
+def _claiming_config() -> VaqConfig:
+    """A config that will claim, whatever this build happens to contain.
+
+    ``packed`` is normally the answer to "does this build have the kernels", and
+    the CPU box running these tests has none. The claiming logic is independent
+    of that, so it is set directly rather than faked at a lower level.
+    """
+    config = VaqConfig.from_config(_read_json(SIDECAR))
+    config.packed = True
+    return config
+
+
+def test_config_claims_a_packed_weight_by_its_layer_relative_name():
+    config = _claiming_config()
+    # The same weight, reached through three different absolute prefixes: the
+    # checkpoint's own, the model's remapped one, and MTP's second copy.
+    for prefix in [
+        "fixture.attn.in_proj_a",
+        "model.language_model.layers.11.fixture.attn.in_proj_a",
+        "mtp.layers.0.fixture.attn.in_proj_a",
+    ]:
+        layer = object.__new__(ReplicatedLinear)
+        assert isinstance(config.get_quant_method(layer, prefix), VaqLinearMethod), (
+            prefix
+        )
+
+
+def test_config_claims_a_merged_module_by_its_owner():
+    """A merged module has no checkpoint name; its owner is all there is."""
+    config = _claiming_config()
+    for cls in (MergedColumnParallelLinear, QKVParallelLinear):
+        merged = object.__new__(cls)
+        got = config.get_quant_method(
+            merged, "model.layers.4.fixture.attn.gate_up_proj"
+        )
+        assert isinstance(got, VaqLinearMethod), cls.__name__
+
+
+def test_config_leaves_everything_else_unquantized():
+    config = _claiming_config()
+    plain = object.__new__(ReplicatedLinear)
+    merged = object.__new__(MergedColumnParallelLinear)
+    cases = [
+        # A sibling of a VAQ weight that is not itself one.
+        (plain, "layers.2.fixture.attn.rotary_emb"),
+        # Right leaf, wrong module: shape-only matching would claim this, and
+        # the router gate really is the same shape as k_proj in this model.
+        (plain, "layers.2.mlp.gate"),
+        # Not a linear at all.
+        (torch.nn.LayerNorm(4), "fixture.attn.in_proj_a"),
+        (SimpleNamespace(), "fixture.attn.in_proj_a"),
+        # A merged module whose owner has no packed weights.
+        (merged, "layers.2.mlp.experts.gate_up_proj"),
+    ]
+    for layer, prefix in cases:
+        assert config.get_quant_method(layer, prefix) is None, prefix
+
+
+# ---------------------------------------------------------------------------
+# VaqLinearMethod: a layer that computes from the codes
+# ---------------------------------------------------------------------------
+
+
+class _FakeLinear(torch.nn.Module):
+    """Enough of a ColumnParallelLinear for the method to talk to.
+
+    A real one needs a process group. The method only reads ``tp_size`` and
+    ``tp_rank`` off the layer and asks whether it is row-parallel, so a plain
+    module with those two attributes exercises the same code.
+    """
+
+    def __init__(self, tp_size: int = 1, tp_rank: int = 0) -> None:
+        super().__init__()
+        self.tp_size = tp_size
+        self.tp_rank = tp_rank
+
+
+class _FakeRowLinear(RowParallelLinear):
+    """The same, but the method must now treat it as row-parallel.
+
+    Subclassing ``RowParallelLinear`` without constructing one keeps the
+    ``isinstance`` answer true while skipping the process group a real one
+    insists on.
+    """
+
+    def __init__(self, tp_size: int = 1, tp_rank: int = 0) -> None:
+        torch.nn.Module.__init__(self)
+        self.tp_size = tp_size
+        self.tp_rank = tp_rank
+
+
+def _load_packed(
+    names: list[str],
+    shard_ids: list,
+    layer: torch.nn.Module | None = None,
+) -> tuple[VaqLinearMethod, torch.nn.Module]:
+    config = _claiming_config()
+    method = VaqLinearMethod(config, ATTN_LAYER)
+    layer = layer if layer is not None else _FakeLinear()
+    method.create_weights(
+        layer,
+        input_size_per_partition=2560,
+        output_partition_sizes=[sum(MANIFEST["tensors"][n]["shape"][0] for n in names)],
+        input_size=2560,
+        output_size=0,
+        params_dtype=torch.float16,
+        weight_loader=lambda *a, **kw: pytest.fail("the VAQ loader should run"),
+    )
+    for name, shard_id in zip(names, shard_ids):
+        rec = MANIFEST["tensors"][name]
+        blob = pack_blob(name, rec["container"], tuple(rec["shape"]), _payload(name))
+        layer.weight.weight_loader(layer.weight, blob, shard_id)
+    method.process_weights_after_loading(layer)
+    return method, layer
+
+
+def _dense_weight(name: str) -> torch.Tensor:
+    rec = MANIFEST["tensors"][name]
+    return dequant(_payload(name), CONTAINERS[rec["container"]], tuple(rec["shape"]))
+
+
+@pytest.mark.parametrize("tokens", [1, 3, 8, 33])
+def test_packed_layer_computes_what_the_dense_weight_would(tokens):
+    method, layer = _load_packed([ATTN], [None])
+    x = torch.randn(tokens, 2560, dtype=torch.float16)
+    got = method.apply(layer, x)
+    assert got.shape == (tokens, 48)
+    assert got.dtype is torch.float16
+    assert torch.equal(got, x @ _dense_weight(ATTN).t())
+
+
+def test_packed_layer_concatenates_merged_shards_in_order():
+    """Shard ids arrive out of order; the output must not follow that order.
+
+    The two blobs are handed over as shard 1 then shard 0, so a loader that
+    simply kept insertion order would swap the two halves of the output -- and
+    every test that checks a single shard would still pass.
+    """
+    method, layer = _load_packed([ATTN, EXPERT], [1, 0])
+    x = torch.randn(2, 2560, dtype=torch.float16)
+    got = method.apply(layer, x)
+    want = x @ torch.cat(
+        [_dense_weight(EXPERT).t(), _dense_weight(ATTN).t()], dim=1
+    )
+    assert got.shape == (2, 48 + 64)
+    assert torch.equal(got, want)
+
+
+def test_packed_layer_is_contiguous_across_ranks():
+    """Sharding the packed weight must equal sharding the dense one.
+
+    This is the whole reason tensor parallelism is worth doing: if the ranks'
+    outputs did not tile the unsharded output, the all-reduce would be summing
+    four copies of the same rows.
+    """
+    x = torch.randn(2, 2560, dtype=torch.float16)
+    halves = []
+    for rank in (0, 1):
+        method, layer = _load_packed(
+            [EXPERT], [None], _FakeLinear(tp_size=2, tp_rank=rank)
+        )
+        halves.append(method.apply(layer, x))
+    got = torch.cat(halves, dim=-1)
+    want = x @ _dense_weight(EXPERT).t()
+    assert got.shape == want.shape
+    assert torch.equal(got, want)
+
+
+def test_row_parallel_layer_holds_only_its_own_column_slice():
+    """A row-parallel weight cannot be sliced packed, so check the dense cut.
+
+    The method decodes and narrows here, which is the one place it deliberately
+    gives up packing. Giving it up is fine; giving it up in the wrong place is
+    not, and nothing else would notice.
+    """
+    w = _dense_weight(EXPERT)
+    x = torch.randn(2, 2560, dtype=torch.float16)
+    for rank in (0, 1):
+        method, layer = _load_packed(
+            [EXPERT], [None], _FakeRowLinear(tp_size=2, tp_rank=rank)
+        )
+        (weight,) = layer._vaq_weights
+        assert weight.resident is None, "a column slice has to be dense"
+        cols = w[:, rank * 1280 : (rank + 1) * 1280]
+        assert torch.equal(weight.dense, cols)
+        act = x[:, rank * 1280 : (rank + 1) * 1280]
+        assert torch.equal(method.apply(layer, act), act @ cols.t())
+
+
+def test_packed_layer_refuses_a_dense_weight():
+    """A claim that went wrong has to say so, not quietly load nothing."""
+    config = _claiming_config()
+    method = VaqLinearMethod(config, "fixture.attn.in_proj_a")
+    layer = _FakeLinear()
+    method.create_weights(
+        layer,
+        input_size_per_partition=2560,
+        output_partition_sizes=[48],
+        input_size=2560,
+        output_size=48,
+        params_dtype=torch.float16,
+    )
+    with pytest.raises(VaqError, match="dense"):
+        layer.weight.weight_loader(layer.weight, torch.zeros(48, 2560), None)
+
+
+def test_packed_layer_refuses_to_run_unloaded():
+    config = _claiming_config()
+    method = VaqLinearMethod(config, "fixture.attn.in_proj_a")
+    layer = _FakeLinear()
+    method.create_weights(
+        layer,
+        input_size_per_partition=2560,
+        output_partition_sizes=[48],
+        input_size=2560,
+        output_size=48,
+        params_dtype=torch.float16,
+    )
+    with pytest.raises(VaqError, match="no packed weight"):
+        method.process_weights_after_loading(layer)
+
+
+def test_packing_keeps_the_weight_smaller_than_the_weight():
+    """Not vacuous: if the resident were secretly dense, apply() would still
+    pass every test above and the format would be saving nothing."""
+    method, layer = _load_packed([EXPERT], [None])
+    (weight,) = layer._vaq_weights
+    assert weight.resident is not None and weight.dense is None
+    assert weight.resident.resident_bytes() < weight.resident.dense_bytes()
+    assert layer.weight.numel() == 0
+

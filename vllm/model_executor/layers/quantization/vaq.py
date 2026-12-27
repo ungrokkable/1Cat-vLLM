@@ -3,28 +3,47 @@
 
 VAQ is a *container* format rather than a compute format.  A VAQ checkpoint
 stores each weight as four byte streams (codes / index / scale / meta) plus a
-``vaq.json`` sidecar describing the entropy container that produced them.  The
-weights are decoded back to fp16 while they stream off disk, so the model is
-constructed exactly as an unquantized fp16 model and every existing kernel
-path is used unchanged.
+``vaq.json`` sidecar describing the entropy container that produced them.
 
-That means this config is deliberately inert: :meth:`VaqConfig.get_quant_method`
-returns ``None`` for every layer type, and the real work happens in
-:func:`vllm.model_executor.layers.vaq.wrap_weights_iterator`, which the default
-loader installs when it sees a ``vaq.json`` next to the shards.
+There are two ways to serve such a checkpoint, and this config picks between
+them per tensor:
 
-Keeping the config around is still worth it -- it is what makes
-``--quantization vaq`` a valid choice, what rejects pre-SM70 GPUs up front, and
-what fails fast on a corrupt or mismatched sidecar instead of mid-load.
+* **Packed.**  A rank-2 (ordinary matrix) weight is handed to its layer still
+  compressed, as one blob, and :class:`VaqLinearMethod` keeps it that way: the
+  streams are the resident weight, and dense values only ever exist inside a
+  bounded scratch buffer.  This is what VAQ is for -- it is the difference
+  between holding 2.9 GB of attention weights and holding 12 GB of them.
+* **Decoded at load.**  Everything else -- and every rank-2 weight whose layer
+  declines it -- is expanded back to fp16 while it streams off disk, so the
+  model is constructed exactly as an unquantized one and every existing kernel
+  path is used unchanged.
+
+Rank-3 tensors (the fused expert banks) always take the second path today.  They
+are 95% of a real checkpoint's bytes, so ``--quantization vaq`` still cannot boot
+the full model until a ``FusedMoE`` method consumes them packed; see VAQ.md.
+
+Packing is opt-in and only this config can opt in, because only it knows a layer
+will be there to receive the result: :func:`request_packed_weights` is what keeps
+the weights iterator and :meth:`get_quant_method` from disagreeing, and either
+disagreement -- a blob with no taker, or a taker with no blob -- is a load that
+dies halfway through.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    LinearMethodBase,
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -33,15 +52,118 @@ from vllm.model_executor.layers.vaq import (
     FORMAT_TAG,
     SIDECAR_NAME,
     VaqContainer,
+    VaqError,
     VaqSpec,
+    has_vaq_row_ops,
+    is_vaq_blob,
+    packed_tensor_names,
+    request_packed_weights,
+    unpack_blob,
     validate_sidecar,
 )
+from vllm.model_executor.layers.vaq_resident import (
+    GEMV_MAX_TOKENS,
+    VaqResident,
+    slice_packed,
+)
+from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import is_quantized_kv_cache
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization import QuantizationMethods
 
 logger = logging.getLogger(__name__)
+
+# Rows decoded at a time when a large-M batch has to fall back to
+# decode-then-GEMM. Bounds the scratch to one tile instead of the whole weight.
+DENSE_TILE_ROWS = 512
+
+# ``model.language_model.layers.7.self_attn.q_proj.weight`` and
+# ``model.layers.7.self_attn.q_proj.weight`` name the same weight, and MTP's
+# ``mtp.layers.0....`` is the same module shape again. Everything a layer can
+# recognise about itself is what comes after the layer index, so that is the
+# only part worth comparing.
+_LAYER_SCOPE = re.compile(r"^.*\blayers\.\d+\.")
+
+
+def _layer_relative(name: str) -> str:
+    """``layers.<N>.`` and everything before it, removed."""
+    return _LAYER_SCOPE.sub("", name, count=1)
+
+
+def _weight_rel(name: str) -> str:
+    """A checkpoint weight name, layer-relative and without the ``.weight``."""
+    rel = _layer_relative(name)
+    return rel[: -len(".weight")] if rel.endswith(".weight") else rel
+
+
+def _owner(name: str) -> str:
+    """The module a weight belongs to, relative to its layer.
+
+    ``self_attn.q_proj.weight`` -> ``self_attn``.  Claiming a *merged* module by
+    its owner rather than by its own name is what makes it recognisable at all:
+    ``qkv_proj`` is assembled from ``q_proj``/``k_proj``/``v_proj`` by the
+    model's own mapper, which runs before any quant code sees a tensor, and no
+    quant config is going to reproduce that table for every model family.
+    """
+    return _weight_rel(name).rpartition(".")[0]
+
+
+def _shard_order(shard_id: Any) -> int:
+    """Where a checkpoint tensor sits in its merged module's output.
+
+    Shard ids arrive as ``None``, an ``int``, a ``str`` (``"q"``/``"k"``/``"v"``)
+    or a ``tuple`` (``in_proj_qkv`` fills three adjacent slots at once), so they
+    cannot simply be sorted. The tuple's first element is its position, which is
+    all the ordering here needs.
+    """
+    if shard_id is None:
+        return 0
+    if isinstance(shard_id, str):
+        return {"q": 0, "k": 1, "v": 2}[shard_id]
+    if isinstance(shard_id, tuple):
+        return int(shard_id[0])
+    return int(shard_id)
+
+
+class VaqWeight:
+    """One resident weight of a layer: packed, or dense where packing cannot cut.
+
+    Row-parallel layers get the dense form. A VAQ row is a variable-length bit
+    record, so rows slice cleanly and columns do not: ``o_proj`` is sharded along
+    ``k``, which would mean re-cutting every row of the code stream individually.
+    Decoding once and narrowing is cheaper to be right about, and the result is
+    still only ``1/tp`` of the dense weight.
+    """
+
+    __slots__ = ("name", "resident", "dense")
+
+    def __init__(
+        self,
+        name: str,
+        resident: VaqResident | None,
+        dense: torch.Tensor | None,
+    ) -> None:
+        self.name = name
+        self.resident = resident
+        self.dense = dense
+
+    @property
+    def k(self) -> int:
+        return self.resident.k if self.resident is not None else self.dense.shape[1]
+
+    @property
+    def n(self) -> int:
+        return self.resident.m if self.resident is not None else self.dense.shape[0]
+
+    def __repr__(self) -> str:
+        if self.resident is not None:
+            return (
+                f"VaqWeight({self.name} packed "
+                f"{self.resident.bits_per_param():.3f} b/p)"
+            )
+        return f"VaqWeight({self.name} dense {tuple(self.dense.shape)})"
+
 
 
 class VaqConfig(QuantizationConfig):
@@ -69,6 +191,19 @@ class VaqConfig(QuantizationConfig):
         self.containers = containers
         self.tensors = tensors
         self.raw = raw
+
+        # Which weights can be claimed by name, and which modules hold packed
+        # weights that no name can reach (the merged ones). Both come from the
+        # manifest alone, before any layer exists.
+        packed = packed_tensor_names(tensors)
+        self._packed_names = {_weight_rel(n) for n in packed}
+        self._packed_owners = {_owner(n) for n in packed}
+        self.packed = request_packed_weights(bool(packed))
+        if packed and not self.packed:
+            logger.info(
+                "VAQ: this build has no sm70 row kernels, so every tensor decodes "
+                "densely at load; the packed path is unavailable"
+            )
 
     # ------------------------------------------------------------------
     # Registration
@@ -126,12 +261,33 @@ class VaqConfig(QuantizationConfig):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
-        """VAQ has no per-layer method -- weights are decoded during loading.
+        """Give a packed weight's owner :class:`VaqLinearMethod`, and nobody else.
 
-        Returning ``None`` makes every layer fall back to its unquantized
-        method, which is exactly right: by the time ``load_weights`` runs, the
-        tensors it receives are already fp16.
+        The test is the layer's own layer-relative name where one exists, and its
+        *owner* only for merged modules, because a merged module has no
+        checkpoint name to look up: ``qkv_proj`` is built from
+        ``q_proj``/``k_proj``/``v_proj`` by the model's mapper, which runs before
+        any quant config sees a tensor. Both forms survive the
+        ``model.language_model.`` -> ``model.`` prefix change and MTP's second
+        copy of the same layer shape without being special-cased.
+
+        Name matching first matters more than it looks: falling back to the owner
+        for everything would also claim a plain linear that merely happens to be
+        a sibling of a VAQ weight, and shape-only matching is worse still -- this
+        checkpoint's router gate is 512x2560, exactly its ``k_proj``.
+
+        Rank-3 expert banks are not claimed. ``FusedMoE`` has no packed VAQ
+        method yet, so those tensors decode densely like they always did.
         """
+        if not self.packed or not isinstance(layer, LinearBase):
+            return None
+        rel = _weight_rel(prefix)
+        if rel in self._packed_names:
+            return VaqLinearMethod(self, prefix)
+        if isinstance(layer, (MergedColumnParallelLinear, QKVParallelLinear)):
+            owner = rel.rpartition(".")[0]
+            if owner in self._packed_owners:
+                return VaqLinearMethod(self, prefix)
         return None
 
     # ------------------------------------------------------------------
@@ -146,13 +302,18 @@ class VaqConfig(QuantizationConfig):
             )
         tensors = self.tensors
         if tensors:
+            n_pack = len(packed_tensor_names(tensors))
             logger.info(
-                "VAQ checkpoint: %d tensors across %d containers (%s)",
+                "VAQ checkpoint: %d tensors across %d containers (%s); %d packed, "
+                "%d decoded at load (row kernels: %s)",
                 len(tensors),
                 len(self.containers),
                 ", ".join(
                     f"{name} {spec}" for name, spec in self.spec_by_container.items()
                 ),
+                n_pack if self.packed else 0,
+                len(tensors) - (n_pack if self.packed else 0),
+                "yes" if has_vaq_row_ops() else "absent",
             )
 
     def describe_rates(self) -> dict[str, str]:
@@ -169,3 +330,259 @@ class VaqConfig(QuantizationConfig):
             raise NotImplementedError(
                 "VAQ does not quantize the KV cache; use --kv-cache-dtype auto."
             )
+
+
+class VaqLinearMethod(LinearMethodBase):
+    """A linear layer whose weight stays compressed in VRAM.
+
+    The whole design turns on one constraint: ``process_weights_after_loading``
+    runs once for the *entire model*, after every weight has been read.  So a
+    layer cannot allocate the dense weight and shrink it later -- all 48 layers
+    would be dense simultaneously, which is the memory the format exists to
+    save.  The parameter created here is therefore a zero-element placeholder,
+    the real weight arrives as a blob stashed on the layer, and the only dense
+    tensor that ever exists is one tile inside :meth:`apply`.
+
+    Merged modules keep a *list* of residents rather than one concatenated
+    weight.  Concatenating packed streams is not a byte-level append: the scale
+    stream is ``Q`` bits per block of ``S`` items, so a tensor whose row is not a
+    whole number of blocks (``input_mix_weight_up``, 320 columns at ``S=64``)
+    leaves its neighbours' scale bits straddling the join.  Keeping the shards
+    apart needs no new primitive, costs one extra kernel launch per merged
+    layer, and makes tensor-parallel sharding a per-shard row slice.
+    """
+
+    def __init__(self, config: VaqConfig, prefix: str) -> None:
+        self.quant_config = config
+        self.prefix = prefix
+
+    # ------------------------------------------------------------------
+    # construction
+    # ------------------------------------------------------------------
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ) -> None:
+        weight = torch.nn.Parameter(
+            torch.empty(0, dtype=torch.uint8), requires_grad=False
+        )
+        layer.register_parameter("weight", weight)
+
+        layer._vaq_out_dtype = params_dtype
+        layer._vaq_weights: tuple[VaqWeight, ...] = ()
+        layer._vaq_blobs: dict[Any, torch.Tensor] | None = {}
+
+        # Replacing the layer's own loader, rather than registering this method
+        # as v2-capable, is the only interception point that covers every shape
+        # a shard id can take. The v1 path narrows ``param.data`` and asserts on
+        # the shape before any parameter override could run, and
+        # ReplicatedLinear has no v2 loader at all.
+        extra_weight_attrs.pop("weight_loader", None)
+        set_weight_attrs(weight, extra_weight_attrs)
+        weight.weight_loader = self._make_weight_loader(layer)
+
+    def _make_weight_loader(self, layer: torch.nn.Module) -> Any:
+        """Take blobs off the stream. Anything else is a claim that went wrong.
+
+        There is no dense fallback here on purpose. The placeholder parameter has
+        no shape to fill, so quietly delegating would either corrupt a merged
+        layer's offsets or leave a layer with no weight at all; naming the layer
+        and stopping is worth more than either.
+        """
+
+        def weight_loader(
+            param: torch.nn.Parameter,
+            loaded_weight: torch.Tensor,
+            loaded_shard_id: Any = None,
+        ) -> None:
+            if is_vaq_blob(loaded_weight):
+                if layer._vaq_blobs is None:
+                    raise VaqError(
+                        f"{self.prefix}: a dense weight arrived after a packed one; "
+                        f"a merged module cannot hold both"
+                    )
+                layer._vaq_blobs[loaded_shard_id] = loaded_weight
+                return
+            raise VaqError(
+                f"{self.prefix}: claimed as a VAQ weight but the checkpoint offered "
+                f"a dense {tuple(loaded_weight.shape)} tensor for shard "
+                f"{loaded_shard_id!r}. The claim is made on the layer's "
+                f"layer-relative name, or on its owner if it is a merged module; "
+                f"one of those is matching something it should not."
+            )
+
+        return weight_loader
+
+    # ------------------------------------------------------------------
+    # post-load
+    # ------------------------------------------------------------------
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        blobs = layer._vaq_blobs
+        layer._vaq_blobs = None
+        if not blobs:
+            raise VaqError(
+                f"{self.prefix}: claimed as a VAQ layer but no packed weight ever "
+                f"reached it. Either the model renamed it away from the manifest, "
+                f"or the checkpoint's {SIDECAR_NAME} lists a weight this build of "
+                f"the model does not create."
+            )
+
+        device = layer.weight.device
+        weights = [
+            self._build(layer, blobs[sid], sid, device)
+            for sid in sorted(blobs, key=_shard_order)
+        ]
+        layer._vaq_weights = tuple(weights)
+
+        packed = sum(w.resident.resident_bytes() for w in weights if w.resident is not None)
+        dense = sum(
+            w.dense.numel() * w.dense.element_size()
+            for w in weights
+            if w.dense is not None
+        )
+        logger.debug(
+            "VAQ %s: %d weight(s), %d packed bytes, %d dense bytes",
+            self.prefix,
+            len(weights),
+            packed,
+            dense,
+        )
+
+    def _build(
+        self, layer: torch.nn.Module, blob: torch.Tensor, shard_id: Any, device: Any
+    ) -> VaqWeight:
+        name, container_name, shape, payload = unpack_blob(blob)
+        container = self.quant_config.containers.get(container_name)
+        if container is None:
+            raise VaqError(
+                f"{name}: blob names container {container_name!r}, which "
+                f"{SIDECAR_NAME} does not define"
+            )
+        if len(shape) != 2:
+            raise VaqError(f"{name}: a linear weight is rank 2, got rank {len(shape)}")
+        m, k = shape
+
+        r0, r1 = _row_shard(layer, m)
+        k0, k1 = _col_shard(layer, k)
+        label = f"{self.prefix}[{name}]"
+
+        if (k0, k1) != (0, k):
+            # Row-parallel: the column slice has to be taken dense. See VaqWeight.
+            whole = VaqResident(label, payload.to(device), container, shape)
+            dense = whole.decode_rows(r0, r1, torch.float16)[:, k0:k1].contiguous()
+            return VaqWeight(label, None, dense)
+
+        if (r0, r1) != (0, m):
+            payload = slice_packed(payload, container.spec, m, k, r0, r1)
+        resident = VaqResident(
+            label, payload.to(device), container, (r1 - r0, k)
+        )
+        return VaqWeight(label, resident, None)
+
+    # ------------------------------------------------------------------
+    # compute
+    # ------------------------------------------------------------------
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        weights: tuple[VaqWeight, ...] = layer._vaq_weights
+        if not weights:
+            raise VaqError(
+                f"{self.prefix}: applied before process_weights_after_loading ran"
+            )
+
+        out_dtype = layer._vaq_out_dtype
+        leading = x.shape[:-1]
+        act = x.reshape(-1, weights[0].k)
+        if not act.is_contiguous():
+            act = act.contiguous()
+
+        parts = [_apply_weight(w, act, out_dtype) for w in weights]
+        out = parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+        if bias is not None:
+            out = out + bias
+        if len(leading) != 1:
+            out = out.view(*leading, out.shape[-1])
+        return out
+
+
+def _row_shard(layer: torch.nn.Module, m: int) -> tuple[int, int]:
+    """Rows of a checkpoint tensor this rank owns.
+
+    Column-parallel modules split the output dim, so a rank owns a contiguous
+    ``m / tp`` band and packing slices it exactly. Row-parallel and replicated
+    modules do not split it, so the rank holds every row.
+    """
+    if isinstance(layer, RowParallelLinear):
+        return 0, m
+    tp = int(getattr(layer, "tp_size", 1))
+    if tp <= 1:
+        return 0, m
+    rank = int(getattr(layer, "tp_rank", 0))
+    per = m // tp
+    if m % tp:
+        raise VaqError(
+            f"{m} packed rows do not split across {tp} ranks; VAQ shards a "
+            f"column-parallel weight by whole rows"
+        )
+    return rank * per, (rank + 1) * per
+
+
+def _col_shard(layer: torch.nn.Module, k: int) -> tuple[int, int]:
+    """The reduction columns this rank owns: everything, unless row-parallel."""
+    if not isinstance(layer, RowParallelLinear):
+        return 0, k
+    tp = int(getattr(layer, "tp_size", 1))
+    if tp <= 1:
+        return 0, k
+    if k % tp:
+        raise VaqError(
+            f"{k} packed columns do not split across {tp} ranks"
+        )
+    rank = int(getattr(layer, "tp_rank", 0))
+    per = k // tp
+    return rank * per, (rank + 1) * per
+
+
+def _apply_weight(w: VaqWeight, act: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """``act @ W.T`` for one resident weight.
+
+    Below ``GEMV_MAX_TOKENS`` the fused kernel reads the codes directly, which is
+    the entire payoff: no dense weight is ever written. Above it the weight is
+    decoded once and used once, in row tiles so the scratch stays one tile, and
+    that is simply the honest cost of not having a fused GEMM yet -- a prefill
+    pays roughly the decode traffic for the weight instead of the dense traffic.
+    """
+    if w.resident is not None and act.dtype == torch.float16:
+        if act.shape[0] <= GEMV_MAX_TOKENS:
+            got = w.resident.gemv(act)
+            if got is not None:
+                return got.to(out_dtype)
+        return _decode_and_mm(w.resident, act, out_dtype)
+    return act.to(w.dense.dtype) @ w.dense.t()
+
+
+def _decode_and_mm(
+    resident: VaqResident, act: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    m_tokens, _ = act.shape
+    out = torch.empty(
+        (m_tokens, resident.m), dtype=out_dtype, device=act.device
+    )
+    for a in range(0, resident.m, DENSE_TILE_ROWS):
+        b = min(a + DENSE_TILE_ROWS, resident.m)
+        tile = resident.decode_rows(a, b, out_dtype)
+        out[:, a:b] = act.to(out_dtype) @ tile.t()
+    return out
