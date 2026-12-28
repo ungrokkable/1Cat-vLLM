@@ -271,7 +271,11 @@ def _expert_scratch(
     return buf
 
 
-def _expert_mm(res: VaqResident, act: torch.Tensor) -> torch.Tensor:
+def _expert_mm(
+    res: VaqResident,
+    act: torch.Tensor,
+    tally: dict[str, int] | None = None,
+) -> torch.Tensor:
     """``act @ W.T`` for one expert, from the codes where the kernel allows.
 
     The GEMV is the point of the streaming path: it reads the packed bytes and
@@ -282,12 +286,59 @@ def _expert_mm(res: VaqResident, act: torch.Tensor) -> torch.Tensor:
     ordinary matmul is still the right answer *here*. The alternative is the
     batched path, which materialises every routed expert at once -- 1.3 GiB on a
     card that had no room for it. One expert at a time costs a 6 MiB tile.
+
+    ``tally``, if given, counts which of the two happened. A streamed step that
+    never reaches the GEMV still avoids the scratch buffer but reads every weight
+    in full, so it is a different machine from the one that was designed, and
+    nothing in the output would say so.
     """
     if act.dtype == torch.float16:
         got = res.gemv(act)
         if got is not None:
+            if tally is not None:
+                tally["gemv"] += 1
             return got
+    if tally is not None:
+        tally["dense"] += 1
     return act.to(torch.float16) @ res.decode(torch.float16).t()
+
+
+_STREAM_REPORTED = False
+
+
+def _report_stream_step(
+    prefix: str, n_tokens: int, n_experts: int, tally: dict[str, int]
+) -> None:
+    """Say once what a streamed step actually used, then stop saying it.
+
+    Whether the packed GEMV ran is the whole difference between this path and
+    the one it replaced, and it is invisible from the outside: if the kernel is
+    missing, retired after disagreeing once, or built for a different arch, the
+    step still streams, still avoids the scratch, and still decodes every weight
+    in full -- a slower version of the old path that looks identical in the
+    output. Forty-nine layers per step is far too often to say so, and once is
+    enough to read out of a serve log.
+    """
+    global _STREAM_REPORTED
+    if _STREAM_REPORTED:
+        return
+    _STREAM_REPORTED = True
+    total = tally["gemv"] + tally["dense"]
+    if tally["gemv"]:
+        logger.info(
+            "VAQ: %s streamed a %d-token step over %d expert(s); the packed GEMV "
+            "served %d of %d projections", prefix, n_tokens, n_experts,
+            tally["gemv"], total,
+        )
+    else:
+        logger.warning(
+            "VAQ: %s streamed a %d-token step over %d expert(s) but the packed "
+            "GEMV served none of the %d projections -- every weight is being "
+            "decoded before the multiply. The scratch buffer is still avoided, "
+            "but none of the bandwidth saving is happening; check that the sm70 "
+            "row ops built and were not retired.",
+            prefix, n_tokens, n_experts, total,
+        )
 
 
 class VaqFusedMoEMethod(FusedMoEMethodBase):
@@ -874,7 +925,9 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         out = torch.zeros(
             (n_tokens * topk, x.shape[1]), dtype=x.dtype, device=x.device
         )
-        for expert in torch.unique(flat_ids[flat_ids >= 0]).tolist():
+        tally = {"gemv": 0, "dense": 0}
+        experts = torch.unique(flat_ids[flat_ids >= 0])
+        for expert in experts.tolist():
             sel = torch.nonzero(flat_ids == expert, as_tuple=True)[0]
             # An expert's row count, not the token count, is what the GEMV is
             # sized by, and top-k can pile every pair onto one expert -- eight
@@ -884,21 +937,22 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
             for lo in range(0, int(sel.numel()), GEMV_MAX_TOKENS):
                 part = sel[lo: lo + GEMV_MAX_TOKENS]
                 rows = xs[part]
-                pre = _expert_mm(self._w13[expert], rows)
+                pre = _expert_mm(self._w13[expert], rows, tally)
                 if self._w13_up is not None:
                     pre = torch.cat(
-                        [pre, _expert_mm(self._w13_up[expert], rows)], dim=1
+                        [pre, _expert_mm(self._w13_up[expert], rows, tally)], dim=1
                     )
                 n_mid = pre.shape[1] // 2 if activation.is_gated else pre.shape[1]
                 mid = torch.empty(
                     (pre.shape[0], n_mid), dtype=pre.dtype, device=pre.device
                 )
                 apply_moe_activation(activation, mid, pre)
-                y = _expert_mm(self._w2[expert], mid)
+                y = _expert_mm(self._w2[expert], mid, tally)
                 if not layer.apply_router_weight_on_input:
                     y = y * flat_w[part].unsqueeze(1).to(y.dtype)
                 out.index_copy_(0, part, y)
 
+        _report_stream_step(self.prefix, n_tokens, int(experts.numel()), tally)
         return out.view(n_tokens, topk, -1).float().sum(dim=1).to(x.dtype)
 
     def apply(

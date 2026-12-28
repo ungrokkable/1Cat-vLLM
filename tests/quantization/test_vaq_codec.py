@@ -2455,34 +2455,50 @@ class _FakeExpert:
     tensors of width 2560 and cannot express one, which is why every batched
     test above monkeypatches the kernel rather than multiplying anything.
 
-    ``gemv`` returns None because the GEMV is CUDA-only, which is also the
-    honest answer on CPU and sends ``_expert_mm`` down its fallback.
+    ``gemv`` returns None by default because the GEMV is CUDA-only, which is also
+    the honest answer on CPU and sends ``_expert_mm`` down its fallback. Pass
+    ``gemv_ok`` to have it answer instead -- the branch where the packed kernel
+    serves the projection is the one the whole path exists for, and it needs a
+    test of its own. It then answers from ``gemv_w``, a *different* matrix, so
+    that which of the two was used is visible in the numbers: if both resolved
+    to the same weight, discarding the kernel's answer and decoding anyway would
+    be indistinguishable from using it, which is the failure worth catching.
     """
 
-    def __init__(self, w: torch.Tensor) -> None:
+    def __init__(self, w: torch.Tensor, gemv_ok: bool = False) -> None:
         self.w = w
+        self.gemv_ok = gemv_ok
         self.codes = torch.empty(0)
         self.widths: list[int] = []
+        g = torch.Generator()
+        g.manual_seed(abs(int(float(w[0, 0]) * 1e6)) % (2 ** 31) + 0x5EED)
+        self.gemv_w = torch.randn(w.shape, generator=g) * 0.25
 
     def gemv(self, act: torch.Tensor) -> torch.Tensor | None:
         self.widths.append(int(act.shape[0]))
-        return None
+        if not self.gemv_ok:
+            return None
+        # fp16 out, because that is what the real kernel returns; answering in
+        # float64 would quietly change the dtype the rest of the step runs in.
+        return (act.double() @ self.gemv_w.double().t()).to(torch.float16)
 
     def decode(self, out_dtype: torch.dtype = torch.float16) -> torch.Tensor:
         return self.w.to(out_dtype)
 
 
 def _streamed_setup(keep: list[int], n_experts: int, k: int = 16, i: int = 8,
-                    seed: int = 0):
+                    seed: int = 0, gemv_ok: bool = False):
     """A cut expert set with a geometry the matmul chain actually closes on."""
     g = torch.Generator().manual_seed(seed)
     layer = _FakeMoELayer(keep, n_experts)
     method = _moe_method(len(keep))
     method._w13 = [
-        _FakeExpert(torch.randn(2 * i, k, generator=g) * 0.25) for _ in keep
+        _FakeExpert(torch.randn(2 * i, k, generator=g) * 0.25, gemv_ok)
+        for _ in keep
     ]
     method._w2 = [
-        _FakeExpert(torch.randn(k, i, generator=g) * 0.25) for _ in keep
+        _FakeExpert(torch.randn(k, i, generator=g) * 0.25, gemv_ok)
+        for _ in keep
     ]
     method._shape13, method._shape2 = (2 * i, k), (k, i)
     method._build_expert_maps(layer, len(keep), torch.device("cpu"))
@@ -2504,19 +2520,22 @@ def _silu_and_mul(activation, output: torch.Tensor, input: torch.Tensor):
 
 
 def _expert_reference(method, keep, x, topk_weights, topk_ids, on_input: bool,
-                      w13_up=None):
+                      w13_up=None, weight: str = "w"):
     """What the routed experts compute, written out in float64.
 
     Deliberately a transcription of the definition rather than of
     ``_apply_streamed``: gate is the *first* half of w13 and the router weight
     rides on the input side only when the layer says so, and a test that copied
     the implementation would agree with it no matter which was wrong.
+
+    ``weight`` names the attribute to read, which is how the GEMV test asks
+    about the kernel's weights rather than the decoded ones.
     """
     silu = torch.nn.functional.silu
     x64 = x.double()
     n, k = x64.shape
     topk = int(topk_ids.shape[1])
-    i = int(method._w2[0].w.shape[1])
+    i = int(getattr(method._w2[0], weight).shape[1])
     acc = torch.zeros(n, k, dtype=torch.float64)
     for t in range(n):
         for j in range(topk):
@@ -2526,15 +2545,15 @@ def _expert_reference(method, keep, x, topk_weights, topk_ids, on_input: bool,
             e = keep.index(gexp)
             wt = float(topk_weights[t, j])
             rows = x64[t] * wt if on_input else x64[t]
-            gate = rows @ method._w13[e].w.double().t()
+            gate = rows @ getattr(method._w13[e], weight).double().t()
             if w13_up is None:
                 pre = gate
             else:
                 pre = torch.cat(
-                    [gate, rows @ w13_up[e].w.double().t()], dim=0
+                    [gate, rows @ getattr(w13_up[e], weight).double().t()], dim=0
                 )
             mid = silu(pre[:i]) * pre[i:]
-            y = mid @ method._w2[e].w.double().t()
+            y = mid @ getattr(method._w2[e], weight).double().t()
             acc[t] += y if on_input else y * wt
     return acc
 
@@ -2586,6 +2605,43 @@ def test_a_streamed_moe_step_matches_the_dense_expert_math(monkeypatch):
     _assert_close(
         out, _expert_reference(method, keep, x, weights, ids, False),
         "streamed step disagrees with the experts",
+    )
+
+
+def test_a_streamed_moe_step_uses_the_packed_gemv_when_the_kernel_answers(
+    monkeypatch,
+):
+    """The branch the whole path exists for, which CPU cannot reach on its own.
+
+    ``_expert_mm`` prefers ``res.gemv(act)`` and only falls back to decoding. On
+    a CPU box the GEMV always declines, so every other test here exercises the
+    fallback and none of them would notice a ``_expert_mm`` that threw the
+    kernel's answer away and decoded anyway -- same result, permanently slower,
+    and invisible until someone compared tokens/s against a prediction. So this
+    answers the call and requires the step to still be right.
+    """
+    keep, n_experts = [1, 3], 4
+    method, layer = _streamed_setup(keep, n_experts, gemv_ok=True)
+    calls: list = []
+
+    x = torch.randn(3, 16, dtype=torch.float16)
+    ids = torch.tensor([[1, 0], [3, 1], [0, 3]], dtype=torch.int64)
+    weights = torch.rand(3, 2, dtype=torch.float32)
+
+    out = _stream(method, layer, x, weights, ids, monkeypatch, calls)
+
+    asked = [w for e in method._w13 + method._w2 for w in e.widths]
+    assert asked, "the streamed step never called gemv at all"
+    gemv_ref = _expert_reference(
+        method, keep, x, weights, ids, False, weight="gemv_w"
+    )
+    dense_ref = _expert_reference(method, keep, x, weights, ids, False)
+    assert float((gemv_ref - dense_ref).abs().max()) > 1e-3, (
+        "the kernel's weights and the decoded ones agree, so this test could "
+        "not tell which path produced the output"
+    )
+    _assert_close(
+        out, gemv_ref, "the packed GEMV result was not what the step used"
     )
 
 
