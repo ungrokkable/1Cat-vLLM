@@ -46,6 +46,7 @@ from vllm.model_executor.layers.quantization.vaq import (
 )
 from vllm.model_executor.layers.vaq import (
     SIDECAR_NAME,
+    STREAM_PAD,
     STREAM_SUFFIXES,
     VaqContainer,
     VaqError,
@@ -1059,7 +1060,7 @@ def test_resident_still_decodes_when_the_kernel_is_absent(name):
     got = res.decode_rows_on_device(0, min(4, res.m))
     if not _HAS_ROW_OPS:
         assert got is None, "declining must be None, not an exception"
-        assert res._pad is None, "padding must not be built for a torch decode"
+        assert res._pad_len is None, "padding must not be built for a torch decode"
         assert res._scale_tab is None
     ref = dequant(
         _payload(name),
@@ -2379,6 +2380,55 @@ def test_a_fused_moe_step_decodes_and_renumbers_only_the_routed_experts(monkeypa
     assert torch.equal(seen["weights"], topk_weights)
 
 
+def test_two_routed_steps_of_different_width_share_one_scratch(monkeypatch):
+    """The active set swings; the allocation behind it must not.
+
+    A 2048-token prefill lights up nearly every local expert and a decode step a
+    handful, so a scratch sized by the active set is a multi-gigabyte allocation
+    that changes size every single step -- against a card whose KV cache was
+    sized to the last free byte. The first real boot died exactly there: a 2 MiB
+    request failed with 3 GiB sitting in reserved-but-unallocated fragments.
+    The view handed to the kernel still tracks the active set; only the buffer
+    stops moving.
+    """
+    from vllm.model_executor.layers.fused_moe import fused_moe as fmoe
+
+    keep, n_experts = [1, 3], 4
+    method, layer, _bank, _per, cols = _routed_method(keep, n_experts)
+    seen = []
+
+    def fake_impl(*, hidden_states, w1, w2, **_kw):
+        seen.append(
+            (
+                w1.untyped_storage().data_ptr(),
+                w2.untyped_storage().data_ptr(),
+                w1.shape[0],
+            )
+        )
+        return torch.zeros_like(hidden_states)
+
+    monkeypatch.setattr(fmoe, "fused_experts_impl", fake_impl)
+
+    def step(ids: torch.Tensor) -> None:
+        method.apply(
+            layer=layer,
+            x=torch.zeros(ids.shape[0], cols, dtype=torch.float16),
+            topk_weights=torch.rand(ids.shape[0], ids.shape[1], dtype=torch.float32),
+            topk_ids=ids,
+            shared_experts=None,
+            shared_experts_input=None,
+        )
+
+    step(torch.tensor([[1, 3, 0], [2, 3, 1]], dtype=torch.int64))
+    step(torch.tensor([[1]], dtype=torch.int64))
+
+    assert seen[0][2] == 2 and seen[1][2] == 1, "the view stopped tracking the routing"
+    assert seen[0][:2] == seen[1][:2], (
+        "a narrower step reallocated the expert scratch; it must reuse the "
+        "process-wide buffer"
+    )
+
+
 def test_the_routed_expert_path_refuses_weights_on_the_wrong_device():
     """A resident left on the wrong device does not crash -- it just crawls.
 
@@ -3176,3 +3226,103 @@ def test_a_layer_that_wanted_more_rows_than_vaq_loaded_says_so():
     """
     with pytest.raises(VaqError, match="loaded 20 output rows but the layer holds 36"):
         _load_packed([ATTN, ATTN, ATTN], ["q", "k", "v"], _stunted_qkv())
+
+
+# -- the kernels' over-read padding must not be a second copy of the weight ---
+
+
+def _storage_bytes(tensors) -> int:
+    """Bytes the allocator gave up for these tensors, counted per storage.
+
+    Not ``numel``: two views over one allocation cost one allocation, and what
+    matters for whether a card still has room is what it handed over.
+    """
+    seen = {
+        t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+        for t in tensors
+    }
+    return sum(seen.values())
+
+
+def _retained(res: VaqResident) -> int:
+    """Every byte the resident can still reach, whatever it calls it.
+
+    Walks the slots rather than naming tensors, because the whole point is to
+    catch a resident quietly holding something it did not report. A measure that
+    listed ``codes``/``index``/``scale`` by hand was blind to the bug below: the
+    duplicate lived in a private cache, and the numbers looked unchanged.
+    """
+    found: list[torch.Tensor] = []
+    for cls in type(res).__mro__:
+        for slot in getattr(cls, "__slots__", ()):
+            value = getattr(res, slot, None)
+            if isinstance(value, torch.Tensor):
+                found.append(value)
+            elif isinstance(value, (tuple, list)):
+                found.extend(v for v in value if isinstance(v, torch.Tensor))
+    return _storage_bytes(found)
+
+
+@pytest.mark.parametrize("name", [ATTN, EXPERT])
+def test_padding_the_streams_costs_the_padding_not_the_weight(name):
+    """The first device decode used to double the resident.
+
+    The streams are padded because the kernels read in aligned runs and over-read
+    up to a block past the end. That pad used to be cached *beside* the originals
+    -- 48 bytes, which reads like nothing until you notice the cache is a fresh
+    allocation of the whole stream plus the pad. A routed-expert bank is cut into
+    128 residents per tensor per layer and each decodes on the first step that
+    routes to it, so the doubling lands ~384 times per layer, during serving,
+    after the memory profile has been taken and the KV cache sized against
+    whatever was left. It is what tipped a card over at a 2 MiB request.
+    """
+    res = _resident(name)
+    before = _retained(res)
+    streams = _storage_bytes((res.codes, res.index, res.scale))
+    reported = res.resident_bytes()
+    unpadded = [t.numel() for t in (res.codes, res.index, res.scale)]
+
+    padded = res._device_streams()
+    grown = _retained(res) - before
+    assert grown <= 3 * STREAM_PAD, (
+        f"padding the streams cost {grown / 1024:.1f} KiB on top of "
+        f"{before / 1024:.1f} KiB retained, of which the streams themselves "
+        f"are {streams / 1024:.1f} KiB. The pad is {3 * STREAM_PAD} B; "
+        "everything above that is a second copy of the weight."
+    )
+    assert [t.numel() for t in padded] == [n + STREAM_PAD for n in unpadded]
+    assert res.resident_bytes() == reported, "the size report must not move"
+
+    again = res._device_streams()
+    assert [t.data_ptr() for t in again] == [t.data_ptr() for t in padded], (
+        "the second decode must reuse the padded streams, not rebuild them"
+    )
+
+
+@pytest.mark.parametrize("name", [ATTN, EXPERT])
+def test_a_padded_resident_still_slices_and_decodes_exactly_as_before(name):
+    """Everything that reasons about the payload has to see through the pad.
+
+    ``payload`` is what ``slice`` cuts a new resident out of, and a code stream
+    running 16 bytes long would fail the new resident's own slack test for
+    reasons that have nothing to do with the checkpoint. The decoders pass
+    explicit item counts so they were never at risk; the length-reasoning code
+    was, and this is the test that keeps it that way.
+    """
+    res = _resident(name)
+    rows = max(1, res.m // 3)
+    plain = res.slice(0, rows).decode(torch.float16)
+    plain_bytes = res.slice(0, rows).resident_bytes()
+    unpadded = [t.numel() for t in (res.codes, res.index, res.scale)]
+
+    res._device_streams()
+    assert (
+        res.payload.codes.numel(),
+        res.payload.index.numel(),
+        res.payload.scale.numel(),
+    ) == tuple(unpadded), "payload must still be the exact streams, not padded ones"
+
+    assert torch.equal(res.decode_rows(0, rows, torch.float16), plain)
+    after = res.slice(0, rows)
+    assert torch.equal(after.decode(torch.float16), plain)
+    assert after.resident_bytes() == plain_bytes

@@ -261,7 +261,7 @@ class VaqResident:
         "family",
         "name",
         "_total_code_bits",
-        "_pad",
+        "_pad_len",
         "_scale_tab",
     )
 
@@ -340,10 +340,9 @@ class VaqResident:
                 f"{int(self.codes.numel()) << 3}-bit code stream; the index and "
                 f"code streams disagree"
             )
-        # Built on first device decode, not here: a resident that only ever
-        # decodes on CPU should not pay for padding, and resident_bytes() should
-        # report the payload rather than the slack the kernels need.
-        self._pad: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        # Lengths of the three streams once the kernels' over-read padding is
+        # appended, or None while they are still unpadded. See _device_streams.
+        self._pad_len: dict[str, int] | None = None
         self._scale_tab: torch.Tensor | None = None
 
     # -- size ------------------------------------------------------------------
@@ -353,13 +352,37 @@ class VaqResident:
         """Bits of code stream this resident occupies. Known without a device read."""
         return self._total_code_bits
 
+    @property
+    def _streams(self) -> tuple[tuple[str, torch.Tensor], ...]:
+        """The three bit streams, keyed as ``_pad_len`` keys them.
+
+        ``meta`` is deliberately absent: it is a small header the kernels read in
+        full, never streamed past the end, so it is never padded.
+        """
+        return (
+            ("codes", self.codes),
+            ("index", self.index),
+            ("scale", self.scale),
+        )
+
     def stream_bytes(self) -> int:
-        return int(
-            self.codes.numel()
-            + self.index.numel()
-            + self.scale.numel()
+        return (
+            sum(self._exact(name, t).numel() for name, t in self._streams)
             + self.meta.numel()
         )
+
+    def _exact(self, name: str, t: torch.Tensor) -> torch.Tensor:
+        """A stream with the kernels' over-read padding taken back off.
+
+        ``_device_streams`` may have replaced the stream with a padded copy, so
+        anything that reasons about the payload's *length* -- this size report,
+        the payload a slice is cut from -- has to look through it. Anything that
+        passes an explicit item count or bit offset (both decoders) need not,
+        which is why the padding is harmless where it is.
+        """
+        if self._pad_len is None:
+            return t
+        return t.narrow(0, 0, self._pad_len[name])
 
     def resident_bytes(self) -> int:
         """Everything this weight keeps on device, including the offset table."""
@@ -395,8 +418,16 @@ class VaqResident:
         Reconstructed rather than stored: the resident already holds exactly these
         tensors, so this is four references, and keeping it a property means there
         is no second copy of the streams to fall out of step with the first.
+
+        Narrowed rather than handed straight back, because the streams may have
+        been replaced by padded copies. ``slice`` cuts a new resident out of this,
+        and a resident whose code stream ran 16 bytes long would fail its own
+        slack test for reasons that have nothing to do with the checkpoint.
         """
-        return VaqPayload(self.codes, self.index, self.scale, self.meta)
+        codes, index, scale = (
+            self._exact(name, t) for name, t in self._streams
+        )
+        return VaqPayload(codes, index, scale, self.meta)
 
     # -- sub-ranges ------------------------------------------------------------
 
@@ -455,23 +486,43 @@ class VaqResident:
     def _device_streams(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The three streams, padded once for the kernels' aligned reads.
 
-        Built lazily and cached: padding is 48 bytes, which is nothing, but doing
-        it in ``__init__`` would put it in ``resident_bytes()`` and make the
-        reported footprint depend on whether a device decode has happened yet.
+        The padding is 16 bytes per stream. The cache that holds it is not:
+        ``torch.cat`` returns a fresh allocation of the whole stream plus the
+        pad, so caching it *beside* the originals would double what a resident
+        retains. That is no rounding error here. A routed-expert bank is cut
+        into 128 residents per tensor per layer and each one decodes on the
+        first step that routes to it, so "48 bytes" shows up ~384 times per
+        layer -- about the size of the bank over again -- and it shows up while
+        serving, after the memory profile has been taken and the KV cache sized
+        against whatever was left. The first such growth is what tipped a card
+        over at 2 MiB with 3 GiB of reserved-but-unallocated fragments.
+
+        So the padded copy *replaces* the streams instead of shadowing them, and
+        the true lengths are recorded so ``payload`` and ``stream_bytes`` still
+        see the payload rather than the slack. Retention rises by 48 bytes
+        rather than by 100%.
+
+        Still lazy: a resident that only ever decodes on CPU should not pay for
+        padding it will never read.
         """
-        if self._pad is None:
-            self._pad = tuple(
-                torch.cat(
-                    [
-                        t.contiguous(),
-                        torch.zeros(
-                            STREAM_PAD, dtype=torch.uint8, device=t.device
-                        ),
-                    ]
-                )
-                for t in (self.codes, self.index, self.scale)
+        if self._pad_len is not None:
+            return self.codes, self.index, self.scale
+        self._pad_len = {name: t.numel() for name, t in self._streams}
+        padded = {
+            name: torch.cat(
+                [
+                    t.contiguous(),
+                    torch.zeros(STREAM_PAD, dtype=torch.uint8, device=t.device),
+                ]
             )
-        return self._pad  # type: ignore[return-value]
+            for name, t in self._streams
+        }
+        self.codes, self.index, self.scale = (
+            padded["codes"],
+            padded["index"],
+            padded["scale"],
+        )
+        return self.codes, self.index, self.scale
 
     def _device_tables(self) -> tuple[torch.Tensor, ...]:
         """The four lookup tables, cast to the dtypes the kernels want.

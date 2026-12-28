@@ -185,6 +185,59 @@ def _mem_check(device: torch.device, where: str) -> None:
             _mem_inventory(device, f"{where} crossed {limit:.0f} GiB")
 
 
+# One expert scratch buffer for the whole process, not one per layer.
+#
+# The routed path has to hand the ordinary fused kernel dense weights, so the
+# experts a step routed to are decoded into scratch first. A fresh
+# ``torch.empty`` per call is the worst citizen on the card: its size changes
+# every step with the size of the active set, it reaches ~1.3 GiB at a
+# 2048-token prefill, and it recurs 49 times per forward. Reallocating that
+# against a card whose KV cache was sized to the last free byte is how a 2 MiB
+# request fails while 3 GiB sits in reserved-but-unallocated fragments.
+#
+# A grow-only buffer fixes the size, and sharing it across layers is what keeps
+# the cost at 1.3 GiB rather than 49 of them. That sharing is sound because the
+# MoE layers run one after another on the same stream: only one is ever writing
+# the buffer, and stream order means the next layer cannot overwrite what this
+# layer's kernel is still reading. It is allocated on the first routed forward,
+# which is inside the memory-profiling run, so the peak the KV cache is sized
+# against already includes it.
+_SCRATCH: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _expert_scratch(
+    device: torch.device,
+    dtype: torch.dtype,
+    slots: int,
+    shape13: tuple[int, int],
+    shape2: tuple[int, int],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The process-wide ``[gate; up]`` and ``down`` scratch, grown if too small."""
+    n13, k13 = shape13
+    n2, k2 = shape2
+    buf = _SCRATCH.get(device)
+    if (
+        buf is None
+        or buf[0].shape[1:] != (n13, k13)
+        or buf[1].shape[1:] != (n2, k2)
+        or buf[0].dtype != dtype
+        or buf[0].shape[0] < slots
+    ):
+        if buf is not None:
+            logger.info(
+                "VAQ: growing the expert scratch from %d to %d slots of %s",
+                buf[0].shape[0],
+                slots,
+                (n13, k13),
+            )
+        buf = (
+            torch.empty((slots, n13, k13), device=device, dtype=dtype),
+            torch.empty((slots, n2, k2), device=device, dtype=dtype),
+        )
+        _SCRATCH[device] = buf
+    return buf
+
+
 class VaqFusedMoEMethod(FusedMoEMethodBase):
     """A ``FusedMoE`` whose expert banks stay compressed in VRAM."""
 
@@ -729,14 +782,18 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
     ) -> torch.Tensor:
         """Decode the routed experts into scratch and run the ordinary kernel.
 
-        The scratch is sized by the *active* set rather than the local one, and the
-        ``expert_map`` handed to ``fused_experts_impl`` is rebuilt to match: global
-        id -> scratch slot, -1 everywhere else. That kernel takes its expert count
-        from ``w1.size(0)`` and drops every (token, expert) pair the map sends to
-        -1, so a rank neither decodes nor computes for experts it was not routed
-        to. At ``--max-num-seqs 1`` with four speculative tokens that is a handful
-        of experts out of 128, which is the whole difference between this and
-        dequantizing the bank.
+        The *view* handed down is sized by the active set rather than the local
+        one, and the ``expert_map`` handed to ``fused_experts_impl`` is rebuilt to
+        match: global id -> scratch slot, -1 everywhere else. That kernel takes
+        its expert count from ``w1.size(0)`` and drops every (token, expert) pair
+        the map sends to -1, so a rank neither decodes nor computes for experts it
+        was not routed to. At ``--max-num-seqs 1`` with four speculative tokens
+        that is a handful of experts out of 128, which is the whole difference
+        between this and dequantizing the bank.
+
+        The buffer behind the view is the process-wide one and does not change
+        size, so the step-to-step swing in how many experts fired costs a shorter
+        copy, not a different allocation.
         """
         from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts_impl
 
@@ -779,10 +836,10 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         if n == 0:
             return torch.zeros_like(x)
 
-        n13, k13 = self._shape13
-        n2, k2 = self._shape2
-        w1 = torch.empty((n, n13, k13), device=x.device, dtype=x.dtype)
-        w2 = torch.empty((n, n2, k2), device=x.device, dtype=x.dtype)
+        buf1, buf2 = _expert_scratch(
+            x.device, x.dtype, len(self._w13), self._shape13, self._shape2
+        )
+        w1, w2 = buf1[:n], buf2[:n]
         for slot, expert in enumerate(active.tolist()):
             gate = self._w13[expert].decode(x.dtype)
             if self._w13_up is None:
