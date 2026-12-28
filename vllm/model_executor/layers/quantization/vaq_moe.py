@@ -35,6 +35,7 @@ wrong strategy.
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -206,6 +207,35 @@ def _mem_check(device: torch.device, where: str) -> None:
 # which is inside the memory-profiling run, so the peak the KV cache is sized
 # against already includes it.
 _SCRATCH: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _stream_ceiling() -> int:
+    """Widest step that streams, or 0 to turn streaming off.
+
+    ``VAQ_MOE_MAX_STREAM_TOKENS``. The two routed paths make different bets --
+    one reads the packed codes once per expert per step, the other decodes once
+    and reuses the weight across the batch -- and which wins is a property of
+    the card, the width, and the routing, none of which are settled by reading
+    the code. A serve window is the only place that question gets answered, and
+    it is short and expensive, so the switch has to be an environment variable
+    rather than an edit and a rebuild.
+
+    Anything above ``GEMV_MAX_TOKENS`` is still correct: an expert's rows are
+    chunked before the GEMV sees them, so a wider step just falls back to a
+    decoded matmul per expert rather than computing wrongly.
+    """
+    raw = os.environ.get("VAQ_MOE_MAX_STREAM_TOKENS", "")
+    if not raw:
+        return GEMV_MAX_TOKENS
+    try:
+        n = int(raw)
+    except ValueError:
+        logger.warning(
+            "VAQ: VAQ_MOE_MAX_STREAM_TOKENS=%r is not an integer; streaming "
+            "steps of at most %d tokens", raw, GEMV_MAX_TOKENS,
+        )
+        return GEMV_MAX_TOKENS
+    return max(0, n)
 
 
 def _expert_scratch(
@@ -943,7 +973,7 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         # on the token count rather than on the experts touched, because that is
         # what guarantees every per-expert GEMV stays within the widths the
         # kernel actually implements.
-        if int(x.shape[0]) <= GEMV_MAX_TOKENS:
+        if int(x.shape[0]) <= _stream_ceiling():
             return self._apply_streamed(
                 layer, x, topk_weights, topk_ids, local
             )

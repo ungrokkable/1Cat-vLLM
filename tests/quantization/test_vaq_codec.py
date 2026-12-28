@@ -2729,6 +2729,51 @@ def test_a_decode_sized_step_streams_and_a_prefill_sized_step_does_not(
         reached.clear()
 
 
+def test_the_streaming_ceiling_can_be_moved_from_the_environment(monkeypatch):
+    """Both routed paths are defensible; only the card knows which wins.
+
+    The switch exists so one serve window can measure them against each other
+    without a rebuild, which makes it load-bearing: a typo in it has to fall
+    back to the default rather than silently disable the feature or raise
+    inside the first forward, four minutes into the only window of the day.
+    """
+    import vllm.model_executor.layers.fused_moe.activation as fact
+    from vllm.model_executor.layers.fused_moe import fused_moe as fmoe
+    from vllm.model_executor.layers.quantization import vaq_moe
+
+    monkeypatch.setattr(fmoe, "fused_experts_impl", lambda **_kw: None)
+    monkeypatch.setattr(fact, "apply_moe_activation", _silu_and_mul)
+
+    def reaches_kernel(n_tok: int) -> bool:
+        reached: list[int] = []
+
+        def fake_impl(*, hidden_states, **_kw):
+            reached.append(int(hidden_states.shape[0]))
+            return torch.zeros_like(hidden_states)
+
+        monkeypatch.setattr(fmoe, "fused_experts_impl", fake_impl)
+        method, layer = _streamed_setup([1, 3], 4)
+        method.apply(
+            layer=layer,
+            x=torch.randn(n_tok, 16, dtype=torch.float16),
+            topk_weights=torch.rand(n_tok, 2, dtype=torch.float32),
+            topk_ids=torch.tensor([[1, 3]] * n_tok, dtype=torch.int64),
+            shared_experts=None,
+            shared_experts_input=None,
+        )
+        return bool(reached)
+
+    monkeypatch.delenv("VAQ_MOE_MAX_STREAM_TOKENS", raising=False)
+    assert not reaches_kernel(1), "the default stopped streaming a decode step"
+
+    monkeypatch.setenv("VAQ_MOE_MAX_STREAM_TOKENS", "0")
+    assert reaches_kernel(1), "VAQ_MOE_MAX_STREAM_TOKENS=0 did not disable streaming"
+
+    monkeypatch.setenv("VAQ_MOE_MAX_STREAM_TOKENS", "not-a-number")
+    assert not reaches_kernel(1), "a malformed value did not fall back to the default"
+    assert vaq_moe._stream_ceiling() == GEMV_MAX_TOKENS
+
+
 
 def test_the_routed_expert_path_refuses_weights_on_the_wrong_device():
     """A resident left on the wrong device does not crash -- it just crawls.
