@@ -1835,6 +1835,9 @@ from vllm.model_executor.layers.fused_moe import FusedMoE  # noqa: E402
 from vllm.model_executor.layers.quantization.vaq_moe import (  # noqa: E402
     VaqFusedMoEMethod,
 )
+from vllm.model_executor.layers.vaq_resident import (  # noqa: E402
+    GEMV_MAX_TOKENS,
+)
 
 
 def _same_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
@@ -2354,9 +2357,14 @@ def test_a_fused_moe_step_decodes_and_renumbers_only_the_routed_experts(monkeypa
 
     monkeypatch.setattr(fmoe, "fused_experts_impl", fake_impl)
 
-    x = torch.zeros(2, cols, dtype=torch.float16)
-    topk_ids = torch.tensor([[1, 3, 0], [2, 3, 1]], dtype=torch.int64)
-    topk_weights = torch.rand(2, 3, dtype=torch.float32)
+    # Above GEMV_MAX_TOKENS on purpose. At or below it the step is streamed one
+    # expert at a time and never reaches the kernel at all, so the test would
+    # pass by observing nothing.
+    n_tok = GEMV_MAX_TOKENS + 4
+    x = torch.zeros(n_tok, cols, dtype=torch.float16)
+    topk_ids = torch.tensor([[1, 3, 0], [2, 3, 1]] * (n_tok // 2),
+                            dtype=torch.int64)
+    topk_weights = torch.rand(n_tok, 3, dtype=torch.float32)
     out = method.apply(
         layer=layer, x=x, topk_weights=topk_weights, topk_ids=topk_ids,
         shared_experts=None, shared_experts_input=None,
@@ -2419,14 +2427,307 @@ def test_two_routed_steps_of_different_width_share_one_scratch(monkeypatch):
             shared_experts_input=None,
         )
 
-    step(torch.tensor([[1, 3, 0], [2, 3, 1]], dtype=torch.int64))
-    step(torch.tensor([[1]], dtype=torch.int64))
+    # Both steps above GEMV_MAX_TOKENS: at or below it the step streams one
+    # expert at a time and there is no scratch to reuse, which is a different
+    # (and separately tested) property.
+    step(torch.tensor([[1, 3]] * (GEMV_MAX_TOKENS + 4), dtype=torch.int64))
+    step(torch.tensor([[1]] * (GEMV_MAX_TOKENS + 1), dtype=torch.int64))
 
     assert seen[0][2] == 2 and seen[1][2] == 1, "the view stopped tracking the routing"
     assert seen[0][:2] == seen[1][:2], (
         "a narrower step reallocated the expert scratch; it must reuse the "
         "process-wide buffer"
     )
+
+
+# ---------------------------------------------------------------------------
+# The streamed decode step: experts applied straight from the packed codes
+# ---------------------------------------------------------------------------
+
+
+class _FakeExpert:
+    """A resident-shaped stand-in that resolves to one known dense matrix.
+
+    The routed-expert path asks a resident for exactly two things, ``gemv(act)``
+    and ``decode(dtype)``, and whether the codes decode correctly is settled by
+    the codec tests above. Substituting a dense matrix is what lets a test use a
+    real ``[2I, K]`` / ``[K, I]`` pair at all: the shipped fixture is two rank-2
+    tensors of width 2560 and cannot express one, which is why every batched
+    test above monkeypatches the kernel rather than multiplying anything.
+
+    ``gemv`` returns None because the GEMV is CUDA-only, which is also the
+    honest answer on CPU and sends ``_expert_mm`` down its fallback.
+    """
+
+    def __init__(self, w: torch.Tensor) -> None:
+        self.w = w
+        self.codes = torch.empty(0)
+        self.widths: list[int] = []
+
+    def gemv(self, act: torch.Tensor) -> torch.Tensor | None:
+        self.widths.append(int(act.shape[0]))
+        return None
+
+    def decode(self, out_dtype: torch.dtype = torch.float16) -> torch.Tensor:
+        return self.w.to(out_dtype)
+
+
+def _streamed_setup(keep: list[int], n_experts: int, k: int = 16, i: int = 8,
+                    seed: int = 0):
+    """A cut expert set with a geometry the matmul chain actually closes on."""
+    g = torch.Generator().manual_seed(seed)
+    layer = _FakeMoELayer(keep, n_experts)
+    method = _moe_method(len(keep))
+    method._w13 = [
+        _FakeExpert(torch.randn(2 * i, k, generator=g) * 0.25) for _ in keep
+    ]
+    method._w2 = [
+        _FakeExpert(torch.randn(k, i, generator=g) * 0.25) for _ in keep
+    ]
+    method._shape13, method._shape2 = (2 * i, k), (k, i)
+    method._build_expert_maps(layer, len(keep), torch.device("cpu"))
+    return method, layer
+
+
+def _silu_and_mul(activation, output: torch.Tensor, input: torch.Tensor):
+    """``apply_moe_activation`` in portable torch, for the tests to stand in.
+
+    SILU in production goes to ``torch.ops._C.silu_and_mul``, which a CUDA build
+    registers for CUDA only -- so a CPU test cannot reach the real one. The
+    substitution is only meaningful while the code under test still calls this
+    name, which the tests below assert by counting the calls.
+    """
+    half = int(input.shape[1]) // 2
+    gate, up = input[:, :half].float(), input[:, half:].float()
+    output.copy_((torch.nn.functional.silu(gate) * up).to(output.dtype))
+    return output
+
+
+def _expert_reference(method, keep, x, topk_weights, topk_ids, on_input: bool,
+                      w13_up=None):
+    """What the routed experts compute, written out in float64.
+
+    Deliberately a transcription of the definition rather than of
+    ``_apply_streamed``: gate is the *first* half of w13 and the router weight
+    rides on the input side only when the layer says so, and a test that copied
+    the implementation would agree with it no matter which was wrong.
+    """
+    silu = torch.nn.functional.silu
+    x64 = x.double()
+    n, k = x64.shape
+    topk = int(topk_ids.shape[1])
+    i = int(method._w2[0].w.shape[1])
+    acc = torch.zeros(n, k, dtype=torch.float64)
+    for t in range(n):
+        for j in range(topk):
+            gexp = int(topk_ids[t, j])
+            if gexp not in keep:
+                continue  # expert_map says -1; the pair contributes nothing
+            e = keep.index(gexp)
+            wt = float(topk_weights[t, j])
+            rows = x64[t] * wt if on_input else x64[t]
+            gate = rows @ method._w13[e].w.double().t()
+            if w13_up is None:
+                pre = gate
+            else:
+                pre = torch.cat(
+                    [gate, rows @ w13_up[e].w.double().t()], dim=0
+                )
+            mid = silu(pre[:i]) * pre[i:]
+            y = mid @ method._w2[e].w.double().t()
+            acc[t] += y if on_input else y * wt
+    return acc
+
+
+def _stream(method, layer, x, topk_weights, topk_ids, monkeypatch, calls):
+    import vllm.model_executor.layers.fused_moe.activation as fact
+
+    def counting(activation, output, input):
+        calls.append(activation)
+        return _silu_and_mul(activation, output, input)
+
+    monkeypatch.setattr(fact, "apply_moe_activation", counting)
+    return method.apply(
+        layer=layer, x=x, topk_weights=topk_weights, topk_ids=topk_ids,
+        shared_experts=None, shared_experts_input=None,
+    )
+
+
+def _assert_close(got: torch.Tensor, want: torch.Tensor, note: str) -> None:
+    diff = float((got.double() - want).abs().max())
+    scale = float(want.abs().max()) or 1.0
+    assert diff <= 2e-2 * scale, (
+        f"{note}: max |diff| {diff:.4e} against |ref|max {scale:.4e}"
+    )
+
+
+def test_a_streamed_moe_step_matches_the_dense_expert_math(monkeypatch):
+    """The streamed step computes what the experts actually mean.
+
+    Nothing downstream can see a streamed step going wrong. The output is the
+    right shape and finite whether the gate landed in the first half or the
+    second, whether the router weight was applied once or twice, and whether a
+    pair this rank does not own contributed its expert's output or nothing. So
+    the check is against the definition, on a routing that includes an expert
+    the map sends to -1.
+    """
+    keep, n_experts = [1, 3], 4
+    method, layer = _streamed_setup(keep, n_experts)
+    calls: list = []
+
+    x = torch.randn(3, 16, dtype=torch.float16)
+    ids = torch.tensor([[1, 0], [3, 1], [0, 3]], dtype=torch.int64)
+    weights = torch.rand(3, 2, dtype=torch.float32)
+
+    out = _stream(method, layer, x, weights, ids, monkeypatch, calls)
+
+    assert out.shape == x.shape
+    assert calls, "the step never reached apply_moe_activation, so it ran no activation"
+    _assert_close(
+        out, _expert_reference(method, keep, x, weights, ids, False),
+        "streamed step disagrees with the experts",
+    )
+
+
+def test_a_streamed_moe_step_applies_the_router_weight_where_the_kernel_does(
+    monkeypatch,
+):
+    """One side or the other, never both, and never neither.
+
+    ``fused_experts_impl`` passes ``apply_router_weight_on_input`` to the first
+    expert kernel and its negation to the second, so the weight is applied
+    exactly once either way. Because the activation between them is not linear,
+    the two placements are genuinely different numbers -- a step that applied
+    the weight on both sides would be off by a factor of the weight per expert,
+    and would still look like a plausible output.
+    """
+    keep, n_experts = [1, 3], 4
+    x = torch.randn(3, 16, dtype=torch.float16)
+    ids = torch.tensor([[1, 0], [3, 1], [0, 3]], dtype=torch.int64)
+    weights = torch.rand(3, 2, dtype=torch.float32)
+
+    got = {}
+    for on_input in (False, True):
+        method, layer = _streamed_setup(keep, n_experts)
+        layer.apply_router_weight_on_input = on_input
+        calls: list = []
+        got[on_input] = (
+            _stream(method, layer, x, weights, ids, monkeypatch, calls),
+            _expert_reference(method, keep, x, weights, ids, on_input),
+        )
+
+    for on_input, (out, want) in got.items():
+        _assert_close(
+            out, want,
+            f"router weight on input={on_input} disagrees with the experts",
+        )
+    assert float((got[False][0].double() - got[True][0].double()).abs().max()) > 1e-3, (
+        "both placements produced the same output, so the flag is being ignored"
+    )
+
+
+def test_a_precut_streamed_step_still_puts_gate_before_up(monkeypatch):
+    """The one error no dimension can reveal.
+
+    A precut checkpoint stores gate and up as separate weights, so the streamed
+    path concatenates the two projections itself. Both halves are the same
+    width, so swapping them changes no shape anywhere and only the numbers
+    notice. The two halves are drawn independently here for exactly that reason.
+    """
+    keep, n_experts = [1, 3], 4
+    method, layer = _streamed_setup(keep, n_experts)
+    g = torch.Generator().manual_seed(7)
+    i, k = 8, 16
+    gate = [_FakeExpert(torch.randn(i, k, generator=g) * 0.25) for _ in keep]
+    up = [_FakeExpert(torch.randn(i, k, generator=g) * 0.25) for _ in keep]
+    method._w13, method._w13_up = gate, up
+    method._shape13 = (2 * i, k)
+
+    x = torch.randn(3, k, dtype=torch.float16)
+    ids = torch.tensor([[1, 0], [3, 1], [0, 3]], dtype=torch.int64)
+    weights = torch.rand(3, 2, dtype=torch.float32)
+    calls: list = []
+
+    out = _stream(method, layer, x, weights, ids, monkeypatch, calls)
+    _assert_close(
+        out,
+        _expert_reference(method, keep, x, weights, ids, False, w13_up=up),
+        "precut gate/up disagrees with gate-then-up",
+    )
+
+
+def test_a_streamed_step_keeps_every_expert_within_the_gemv_widths(monkeypatch):
+    """Top-k can pile every pair onto one expert, and the GEMV has a ceiling.
+
+    The gate that chooses this path bounds the *token* count, but a GEMV is
+    sized by the rows one expert receives, and eight tokens at top-10 is eighty
+    rows on a kernel that implements up to eight. The path therefore chunks an
+    expert's rows; this routes every pair to the same expert and requires both
+    that no call exceeded the ceiling and that the answer is still right.
+    """
+    keep, n_experts = [1, 3], 4
+    method, layer = _streamed_setup(keep, n_experts)
+    n_tok = GEMV_MAX_TOKENS
+    x = torch.randn(n_tok, 16, dtype=torch.float16)
+    ids = torch.full((n_tok, 2), 1, dtype=torch.int64)  # 2*n_tok rows, one expert
+    weights = torch.rand(n_tok, 2, dtype=torch.float32)
+
+    out = _stream(method, layer, x, weights, ids, monkeypatch, [])
+
+    widths = method._w13[0].widths + method._w2[0].widths
+    assert widths, "the expert was never asked for a GEMV"
+    assert max(widths) <= GEMV_MAX_TOKENS, (
+        f"an expert received {max(widths)} rows; the GEMV implements "
+        f"{GEMV_MAX_TOKENS} at most"
+    )
+    _assert_close(
+        out, _expert_reference(method, keep, x, weights, ids, False),
+        "chunking an expert's rows changed the answer",
+    )
+
+
+def test_a_decode_sized_step_streams_and_a_prefill_sized_step_does_not(
+    monkeypatch,
+):
+    """Where the two paths hand over, which is a decision, not an accident.
+
+    Streaming one expert at a time is the right shape when a handful of tokens
+    each visit ten experts, and the wrong one at prefill widths, where a decoded
+    weight would serve thousands of tokens. The boundary is the widest GEMV, so
+    a step at it must never reach the kernel and a step just past it must.
+    """
+    import vllm.model_executor.layers.fused_moe.activation as fact
+    from vllm.model_executor.layers.fused_moe import fused_moe as fmoe
+
+    keep, n_experts = [1, 3], 4
+    reached: list[int] = []
+
+    def fake_impl(*, hidden_states, **_kw):
+        reached.append(int(hidden_states.shape[0]))
+        return torch.zeros_like(hidden_states)
+
+    monkeypatch.setattr(fmoe, "fused_experts_impl", fake_impl)
+    monkeypatch.setattr(fact, "apply_moe_activation", _silu_and_mul)
+
+    for n_tok, expect_kernel in (
+        (GEMV_MAX_TOKENS, False),
+        (GEMV_MAX_TOKENS + 1, True),
+    ):
+        method, layer = _streamed_setup(keep, n_experts)
+        method.apply(
+            layer=layer,
+            x=torch.randn(n_tok, 16, dtype=torch.float16),
+            topk_weights=torch.rand(n_tok, 2, dtype=torch.float32),
+            topk_ids=torch.tensor([[1, 3]] * n_tok, dtype=torch.int64),
+            shared_experts=None,
+            shared_experts_input=None,
+        )
+        assert bool(reached) == expect_kernel, (
+            f"a {n_tok}-token step {'skipped' if not expect_kernel else 'reached'} "
+            f"the fused kernel"
+        )
+        reached.clear()
+
 
 
 def test_the_routed_expert_path_refuses_weights_on_the_wrong_device():
@@ -2971,12 +3272,15 @@ def test_a_precut_step_reassembles_gate_and_up_into_one_w1(monkeypatch):
         return torch.zeros_like(hidden_states)
 
     monkeypatch.setattr(fmoe, "fused_experts_impl", fake_impl)
-    x = torch.zeros(2, cols, dtype=torch.float16)
+    # Above GEMV_MAX_TOKENS: a smaller step is streamed one expert at a time and
+    # never assembles the [gate; up] slab this test is about.
+    n_tok = GEMV_MAX_TOKENS + 4
+    x = torch.zeros(n_tok, cols, dtype=torch.float16)
     method.apply(
         layer,
         x,
-        topk_weights=torch.ones(2, 1, dtype=torch.float32),
-        topk_ids=torch.tensor([[1], [3]], dtype=torch.int64),
+        topk_weights=torch.ones(n_tok, 1, dtype=torch.float32),
+        topk_ids=torch.tensor([[1], [3]] * (n_tok // 2), dtype=torch.int64),
         shared_experts=None,
         shared_experts_input=None,
     )

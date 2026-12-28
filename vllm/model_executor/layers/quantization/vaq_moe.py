@@ -53,7 +53,10 @@ from vllm.model_executor.layers.vaq import (
     read_blob_header,
     unpack_blob,
 )
-from vllm.model_executor.layers.vaq_resident import VaqResident
+from vllm.model_executor.layers.vaq_resident import (
+    GEMV_MAX_TOKENS,
+    VaqResident,
+)
 from vllm.model_executor.utils import set_weight_attrs
 
 if TYPE_CHECKING:
@@ -236,6 +239,25 @@ def _expert_scratch(
         )
         _SCRATCH[device] = buf
     return buf
+
+
+def _expert_mm(res: VaqResident, act: torch.Tensor) -> torch.Tensor:
+    """``act @ W.T`` for one expert, from the codes where the kernel allows.
+
+    The GEMV is the point of the streaming path: it reads the packed bytes and
+    never forms the weight, so an expert costs its packed size in memory
+    traffic rather than its dense size written and then read back.
+
+    When the kernel is absent or retired, decoding this one expert and doing an
+    ordinary matmul is still the right answer *here*. The alternative is the
+    batched path, which materialises every routed expert at once -- 1.3 GiB on a
+    card that had no room for it. One expert at a time costs a 6 MiB tile.
+    """
+    if act.dtype == torch.float16:
+        got = res.gemv(act)
+        if got is not None:
+            return got
+    return act.to(torch.float16) @ res.decode(torch.float16).t()
 
 
 class VaqFusedMoEMethod(FusedMoEMethodBase):
@@ -771,6 +793,84 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         # with FusedMoEModularMethod, which knows nothing about packed banks.
         return None
 
+    def _apply_streamed(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        local: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply each routed expert straight from the packed codes.
+
+        The batched path decodes every expert this step touched into one dense
+        buffer and hands it to ``fused_experts_impl``. That is the right shape
+        for a prefill, where one decoded weight serves thousands of tokens, and
+        the wrong shape for a decode step, where a handful of tokens each visit
+        ten experts and the buffer is sized by the experts touched rather than
+        by the work done. This walks the experts one at a time instead, so
+        nothing wider than a single ``[1280, 2560]`` tile ever exists and the
+        1.3 GiB scratch is never touched.
+
+        It mirrors ``fused_experts_impl`` term for term rather than merely
+        agreeing with it: the same ``apply_moe_activation``, so the gated
+        multiply is the same kernel and in the same order; the router weights
+        applied on the same side of the expert; the top-k reduction accumulated
+        in fp32. That matters because a gate/up swap would change no dimension
+        anywhere -- both halves are the same width -- so only a comparison
+        against the path being replaced would ever notice.
+        """
+        from vllm.model_executor.layers.fused_moe.activation import (
+            MoEActivation,
+            apply_moe_activation,
+        )
+
+        n_tokens = int(x.shape[0])
+        topk = int(topk_ids.shape[1])
+        # Parsed the same way ``fused_experts_impl`` parses the string ``apply``
+        # hands it, so both paths agree on which activation ran. The gate split
+        # follows the activation rather than a layer flag, as the kernel's own
+        # ``adjust_N_for_activation`` does.
+        activation = MoEActivation.from_str(layer.activation.value)
+
+        flat_ids = local.reshape(-1)
+        flat_w = topk_weights.reshape(-1)
+        xs = x.repeat_interleave(topk, dim=0)
+        if layer.apply_router_weight_on_input:
+            xs = xs * flat_w.unsqueeze(1).to(xs.dtype)
+
+        # Pairs this rank does not own stay zero, which is what the batched path
+        # does by mapping them to -1 and zeroing its output cache.
+        out = torch.zeros(
+            (n_tokens * topk, x.shape[1]), dtype=x.dtype, device=x.device
+        )
+        for expert in torch.unique(flat_ids[flat_ids >= 0]).tolist():
+            sel = torch.nonzero(flat_ids == expert, as_tuple=True)[0]
+            # An expert's row count, not the token count, is what the GEMV is
+            # sized by, and top-k can pile every pair onto one expert -- eight
+            # tokens at top-10 is eighty rows on a kernel that implements up to
+            # eight. Chunking keeps every call inside the implemented widths;
+            # the concatenation only happens in that piled-up case.
+            for lo in range(0, int(sel.numel()), GEMV_MAX_TOKENS):
+                part = sel[lo: lo + GEMV_MAX_TOKENS]
+                rows = xs[part]
+                pre = _expert_mm(self._w13[expert], rows)
+                if self._w13_up is not None:
+                    pre = torch.cat(
+                        [pre, _expert_mm(self._w13_up[expert], rows)], dim=1
+                    )
+                n_mid = pre.shape[1] // 2 if activation.is_gated else pre.shape[1]
+                mid = torch.empty(
+                    (pre.shape[0], n_mid), dtype=pre.dtype, device=pre.device
+                )
+                apply_moe_activation(activation, mid, pre)
+                y = _expert_mm(self._w2[expert], mid)
+                if not layer.apply_router_weight_on_input:
+                    y = y * flat_w[part].unsqueeze(1).to(y.dtype)
+                out.index_copy_(0, part, y)
+
+        return out.view(n_tokens, topk, -1).float().sum(dim=1).to(x.dtype)
+
     def apply(
         self,
         layer: "RoutedExperts",
@@ -823,10 +923,11 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         if _stream_is_capturing(x):
             raise VaqError(
                 f"{self.prefix}: the VAQ routed-expert path cannot run inside a "
-                f"CUDA graph. It decodes the experts this step was routed to, so "
-                f"the count is read back to the host and the scratch is sized by "
-                f"it. Run with --enforce-eager (or a cudagraph_mode that leaves "
-                f"the MoE region eager)."
+                f"CUDA graph. Which experts to touch is a property of the tokens "
+                f"in this step, so the set is read back to the host and either "
+                f"the scratch is sized by it or the number of per-expert kernels "
+                f"varies. Run with --enforce-eager (or a cudagraph_mode that "
+                f"leaves the MoE region eager)."
             )
 
         ids = topk_ids.reshape(-1).to(torch.int64)
@@ -835,6 +936,17 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         n = int(active.numel())
         if n == 0:
             return torch.zeros_like(x)
+
+        # A decode step visits a handful of experts with a handful of tokens
+        # each; a prefill visits all of them with thousands. Only the first is
+        # better off one expert at a time -- see _apply_streamed. The bound is
+        # on the token count rather than on the experts touched, because that is
+        # what guarantees every per-expert GEMV stays within the widths the
+        # kernel actually implements.
+        if int(x.shape[0]) <= GEMV_MAX_TOKENS:
+            return self._apply_streamed(
+                layer, x, topk_weights, topk_ids, local
+            )
 
         buf1, buf2 = _expert_scratch(
             x.device, x.dtype, len(self._w13), self._shape13, self._shape2
