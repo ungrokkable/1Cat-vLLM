@@ -616,10 +616,15 @@ class VaqLinearMethod(LinearMethodBase):
             )
 
         device = layer.weight.device
-        weights = [
-            self._build(layer, blobs[sid], sid, device)
-            for sid in sorted(blobs, key=_shard_order)
-        ]
+        pairs: list[tuple[int, VaqWeight]] = []
+        for sid in blobs:
+            pairs.extend(self._build(layer, blobs[sid], sid, device))
+        # Ordered by merged slot, not by the order blobs arrived. A tensor that
+        # fills several slots expands into one weight per slot, and the layer
+        # concatenates this rank's shards in slot order -- [q, k, v, z] here -- so
+        # the order is part of the answer and cannot be left to dict iteration.
+        pairs.sort(key=lambda p: p[0])
+        weights = [w for _, w in pairs]
         layer._vaq_weights = tuple(weights)
 
         _check_partition_sizes(self.prefix, layer, weights)
@@ -640,7 +645,7 @@ class VaqLinearMethod(LinearMethodBase):
 
     def _build(
         self, layer: torch.nn.Module, blob: torch.Tensor, shard_id: Any, device: Any
-    ) -> VaqWeight:
+    ) -> list[tuple[int, VaqWeight]]:
         name, container_name, shape, payload = unpack_blob(blob)
         container = self.quant_config.containers.get(container_name)
         if container is None:
@@ -652,13 +657,45 @@ class VaqLinearMethod(LinearMethodBase):
             raise VaqError(f"{name}: a linear weight is rank 2, got rank {len(shape)}")
         m, k = shape
 
+        blocks = _merged_blocks(layer, name, shard_id, m)
+        if blocks is None:
+            w = self._build_rows(layer, name, container, payload, m, k, shard_id, device)
+            return [(_shard_order(shard_id), w)]
+
+        out: list[tuple[int, VaqWeight]] = []
+        off = 0
+        for idx, rows in blocks:
+            sub = (
+                payload
+                if (off, rows) == (0, m)
+                else slice_packed(payload, container.spec, m, k, off, off + rows)
+            )
+            out.append(
+                (idx, self._build_rows(
+                    layer, f"{name}#b{idx}", container, sub, rows, k, idx, device))
+            )
+            off += rows
+        return out
+
+    def _build_rows(
+        self,
+        layer: torch.nn.Module,
+        name: str,
+        container: Any,
+        payload: torch.Tensor,
+        m: int,
+        k: int,
+        shard_id: Any,
+        device: Any,
+    ) -> VaqWeight:
+        """One output block's rows, sharded the way the layer shards them."""
         r0, r1 = _row_shard(layer, m, shard_id)
         k0, k1 = _col_shard(layer, k)
         label = f"{self.prefix}[{name}]"
 
         if (k0, k1) != (0, k):
             # Row-parallel: the column slice has to be taken dense. See VaqWeight.
-            whole = VaqResident(label, payload.to(device), container, shape)
+            whole = VaqResident(label, payload.to(device), container, (m, k))
             dense = whole.decode_rows(r0, r1, torch.float16)[:, k0:k1].contiguous()
             return VaqWeight(label, None, dense)
 
@@ -698,6 +735,71 @@ class VaqLinearMethod(LinearMethodBase):
         if len(leading) != 1:
             out = out.view(*leading, out.shape[-1])
         return out
+
+
+def _merged_blocks(
+    layer: torch.nn.Module, name: str, shard_id: Any, m: int
+) -> list[tuple[int, int]] | None:
+    """Per-block row counts when one checkpoint tensor fills several merged slots.
+
+    A ``MergedColumnParallelLinear`` divides *each* of its output blocks by
+    ``tp_size`` on its own (``linear.py:743``), so a rank owns a union of disjoint
+    bands. :func:`_row_shard` returns one contiguous band, which is the right
+    answer exactly when the checkpoint tensor is one whole block -- and the wrong
+    answer when it is not.
+
+    This is not hypothetical. ``qwen4_exp/nvidia/model.py:419`` builds the gated
+    delta net with ``gqa_interleaved_layout=False``, so ``in_proj_qkvz`` gets four
+    independent output sizes ``[key_dim, key_dim, value_dim, value_dim]`` =
+    ``[2048, 2048, 6144, 6144]``, while the checkpoint's ``in_proj_qkv`` is a
+    single 10240-row tensor spanning the first three. At tp=4 the layer wants rows
+    ``[0:512] + [2048:2560] + [4096:5632]``; a contiguous ``10240/4`` band hands
+    rank 0 rows ``[0:2560]`` -- all of q and the first half of k. Every rank gets
+    the right *number* of rows and the wrong *rows*, which is why a check that
+    compares totals cannot see it and a coherent model cannot be blamed on shapes.
+
+    Returns None when the tensor is one block, which is the common case and the
+    one ``_row_shard`` already answers correctly. Raises rather than returning None
+    for a multi-block tensor it cannot express: falling through would reproduce the
+    bug silently, and a wrong number is worse than a refused boot.
+    """
+    if not isinstance(shard_id, tuple) or len(shard_id) < 2:
+        return None
+    sizes = getattr(layer, "output_sizes", None)
+    if not sizes:
+        raise VaqError(
+            f"{name}: checkpoint tensor fills merged slots {list(shard_id)} of a "
+            f"{type(layer).__name__}, which publishes no output_sizes. VAQ cannot "
+            f"shard a multi-slot tensor without knowing the slot boundaries."
+        )
+    if not isinstance(layer, ColumnParallelLinear):
+        raise VaqError(
+            f"{name}: multi-slot tensor on a {type(layer).__name__}; VAQ splits "
+            f"merged blocks along the output dim only"
+        )
+    tp = int(getattr(layer, "tp_size", 1))
+    idx = [int(i) for i in shard_id]
+    if any(i < 0 or i >= len(sizes) for i in idx):
+        raise VaqError(
+            f"{name}: slots {idx} out of range for output_sizes {list(sizes)}"
+        )
+    if idx != list(range(idx[0], idx[0] + len(idx))):
+        raise VaqError(
+            f"{name}: slots {idx} are not contiguous, so no ordering of per-block "
+            f"weights reproduces the layer's concatenation"
+        )
+    rows = [int(sizes[i]) for i in idx]
+    if sum(rows) != m:
+        raise VaqError(
+            f"{name}: {m} rows do not cover slots {idx} of output_sizes "
+            f"{list(sizes)}, which sum to {sum(rows)}"
+        )
+    if tp > 1 and any(r % tp for r in rows):
+        raise VaqError(
+            f"{name}: block sizes {rows} do not split across {tp} ranks by whole "
+            f"rows; VAQ shards each merged block independently"
+        )
+    return list(zip(idx, rows))
 
 
 def _row_shard(layer: torch.nn.Module, m: int, shard_id: Any = None) -> tuple[int, int]:
@@ -765,14 +867,21 @@ def _check_partition_sizes(
     declared = getattr(layer, "output_partition_sizes", None)
     if declared is None or len(declared) != len(weights):
         return
-    want = sum(int(n) for n in declared)
-    got = sum(w.n for w in weights)
-    if want != got:
-        raise VaqError(
-            f"{prefix}: this rank loaded {got} output rows but the layer holds "
-            f"{want} ({list(declared)} per shard, {int(layer.tp_size)} ranks). "
-            f"VAQ is sharding this weight differently than the layer does."
-        )
+    # Per shard, not in total. Totals are the reason this check existed for eleven
+    # windows without ever firing on the fault it was written to catch: a rank
+    # handed the wrong 2560 rows of a merged tensor still has 2560 rows, and the
+    # sum agrees with the layer exactly. Only the per-block comparison can tell a
+    # correct partition from a differently-shaped wrong one.
+    for w, d in zip(weights, declared):
+        if int(w.n) != int(d):
+            want = sum(int(n) for n in declared)
+            got = sum(int(x.n) for x in weights)
+            raise VaqError(
+                f"{prefix}: a shard holds {w.n} output rows but the layer holds "
+                f"{d} there ({list(declared)} per shard, {got} total against the "
+                f"layer's {want}, {int(layer.tp_size)} ranks). VAQ is sharding "
+                f"this weight differently than the layer does."
+            )
 
 
 def _apply_weight(w: VaqWeight, act: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:

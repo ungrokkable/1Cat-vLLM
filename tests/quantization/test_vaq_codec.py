@@ -42,6 +42,9 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.quantization.vaq import (
     VaqConfig,
     VaqLinearMethod,
+    VaqWeight,
+    _check_partition_sizes,
+    _merged_blocks,
     _row_shard,
 )
 from vllm.model_executor.layers.vaq import (
@@ -3629,8 +3632,92 @@ def test_a_layer_that_wanted_more_rows_than_vaq_loaded_says_so():
     the rows it allocated, and handing it a quarter of a replicated KV head
     against that is caught here instead of 48 layers deep in a first forward.
     """
-    with pytest.raises(VaqError, match="loaded 20 output rows but the layer holds 36"):
+    with pytest.raises(VaqError, match="a shard holds 4 output rows but the layer holds 12"):
         _load_packed([ATTN, ATTN, ATTN], ["q", "k", "v"], _stunted_qkv())
+
+
+def test_a_wrong_partition_whose_totals_agree_still_fails():
+    """Comparing per shard is the whole point; comparing totals saw nothing.
+
+    The fault this replaces checked ``sum(weights) == sum(declared)``, and a rank
+    handed the wrong *rows* of a merged tensor holds the right *number* of them.
+    Here two shards of 12 and 8 rows against a layer holding 8 and 12 agree
+    exactly in total and disagree exactly per shard -- the shape of the
+    ``in_proj_qkv`` fault, with the numbers made small.
+    """
+    layer = _FakeLinear(1, 0)
+    layer.output_partition_sizes = [8, 12]
+    weights = [
+        VaqWeight("a", None, torch.zeros(12, 4)),
+        VaqWeight("b", None, torch.zeros(8, 4)),
+    ]
+    assert sum(int(w.n) for w in weights) == sum(layer.output_partition_sizes)
+    with pytest.raises(VaqError, match="a shard holds 12 output rows but the layer holds 8"):
+        _check_partition_sizes("fixture.attn", layer, weights)
+
+    _check_partition_sizes(
+        "fixture.attn",
+        layer,
+        [
+            VaqWeight("a", None, torch.zeros(8, 4)),
+            VaqWeight("b", None, torch.zeros(12, 4)),
+        ],
+    )
+
+
+def _fake_merged(output_sizes: list[int], tp_size: int, tp_rank: int):
+    """A ``MergedColumnParallelLinear`` with the slots ``__init__`` would set."""
+    layer = object.__new__(MergedColumnParallelLinear)
+    torch.nn.Module.__init__(layer)
+    layer.tp_size = tp_size
+    layer.tp_rank = tp_rank
+    layer.output_sizes = list(output_sizes)
+    return layer
+
+
+def test_a_tensor_spanning_merged_slots_is_split_at_the_slot_boundaries():
+    """One checkpoint tensor, several merged blocks: each block divides alone.
+
+    The real Qwen3.8-Flash-Next geometry, from ``config.json``: ``key_dim`` 2048,
+    ``value_dim`` 6144, and ``in_proj_qkv`` covering the first three slots with
+    10240 rows. ``_merged_blocks`` reports the slot boundaries; ``_build_rows``
+    then shards each block on its own, so rank 0 ends up owning global rows
+    ``[0:512] + [2048:2560] + [4096:5632]``. A single contiguous ``10240/4`` band
+    was the bug: right row count, wrong rows, on every rank.
+    """
+    sizes = [2048, 2048, 6144, 6144]
+    layer = _fake_merged(sizes, 4, 0)
+    blocks = _merged_blocks(layer, "in_proj_qkv", (0, 1, 2), 10240)
+    assert blocks == [(0, 2048), (1, 2048), (2, 6144)]
+
+    # Compose the blocks the way _build does: slice at the boundaries, then shard.
+    bands, off = [], 0
+    for idx, rows in blocks:
+        r0, r1 = _row_shard(layer, rows, idx)
+        bands.append((off + r0, off + r1))
+        off += rows
+    assert bands == [(0, 512), (2048, 2560), (4096, 5632)]
+    assert sum(hi - lo for lo, hi in bands) == 10240 // 4
+
+    # A tensor that is one whole block needs no split, and _row_shard is right.
+    assert _merged_blocks(layer, "in_proj_z", (3,), 6144) is None
+    assert _row_shard(layer, 6144, 3) == (0, 1536)
+    ba = _fake_merged([48, 48], 4, 0)
+    assert _merged_blocks(ba, "in_proj_ba", (0, 1), 96) == [(0, 48), (1, 48)]
+
+
+def test_an_unrepresentable_multi_slot_tensor_refuses_instead_of_guessing():
+    """Falling through to a contiguous band would reproduce the fault silently."""
+    layer = _fake_merged([2048, 2048, 6144, 6144], 4, 0)
+    with pytest.raises(VaqError, match="do not cover slots"):
+        _merged_blocks(layer, "in_proj_qkv", (0, 1, 2), 8192)
+    with pytest.raises(VaqError, match="not contiguous"):
+        _merged_blocks(layer, "in_proj_qkv", (0, 2), 4096)
+    with pytest.raises(VaqError, match="out of range"):
+        _merged_blocks(layer, "in_proj_qkv", (0, 4), 2048)
+    plain = _FakeLinear(4, 0)
+    with pytest.raises(VaqError, match="publishes no output_sizes"):
+        _merged_blocks(plain, "in_proj_qkv", (0, 1), 1024)
 
 
 # -- the kernels' over-read padding must not be a second copy of the weight ---
