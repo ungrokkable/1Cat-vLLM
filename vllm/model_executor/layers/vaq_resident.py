@@ -46,6 +46,7 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.vaq import (
     DECODE_CHUNK_ITEMS,
@@ -83,6 +84,65 @@ GEMV_MAX_TOKENS = max(GEMV_TOKEN_COUNTS)
 # not cost the decode path that is known good.
 _DEVICE_GEMV_OK = True
 _DEVICE_GEMV_CHECKED = False
+
+# Each device path verifies itself against the reference exactly once per
+# process, on the first range that happens to decode. A checkpoint can carry
+# more than one container spec -- this one holds (3:1),(4:3) for the experts and
+# (6:2),(7:2) for attention, with different scale-code widths -- and one passing
+# check says nothing about a spec it never exercised. VAQ_FORCE_REFERENCE retires
+# the kernels up front, which separates "the kernel is wrong for this spec" from
+# "the weight or the shard is wrong" without changing the weights, the placement
+# or the parallel layout. Scoping it to named containers matters in practice:
+# retiring the expert kernels too makes a boot so slow the window expires
+# before it can answer anything.
+_FORCE_REF_SCOPE: frozenset[str] | None = None
+_FORCED_LOGGED: set[str] = set()
+
+
+def _parse_force_reference(raw: str) -> frozenset[str] | None:
+    """None when off; a set of container names when on; empty set means all.
+
+    Returning one value rather than an `(all, names)` pair is deliberate: the
+    first version did, and `"attn"` came back as `all=True, names={"attn"}`,
+    which every consumer read as "force everything" -- so scoping silently
+    forced the experts too, which is both the wrong experiment and the one that
+    makes a boot too slow to finish.
+    """
+    raw = (raw or "").strip()
+    if raw in ("", "0", "off", "false", "False"):
+        return None
+    if raw in ("1", "on", "true", "True", "all"):
+        return frozenset()
+    names = frozenset(p.strip() for p in raw.split(",") if p.strip())
+    return names or None
+
+
+_FORCE_REF_SCOPE = _parse_force_reference(envs.VAQ_FORCE_REFERENCE)
+
+
+def _forced_reference(container_name: str | None) -> bool:
+    """True when the device kernels are off for this container by request.
+
+    Logged once per container: the serve decodes tens of thousands of weights,
+    and a reader of the log has to be able to tell a deliberate switch from a
+    kernel that retired itself, which returns the same value by a different
+    route.
+    """
+    scope = _FORCE_REF_SCOPE
+    if scope is None:
+        return False
+    if scope and container_name not in scope:
+        return False
+    key = container_name or "*"
+    if key not in _FORCED_LOGGED:
+        _FORCED_LOGGED.add(key)
+        logger.info(
+            "VAQ: VAQ_FORCE_REFERENCE=%s disables the sm70 kernels for container "
+            "%r; using the torch reference decode and a plain matmul there",
+            "all" if not scope else ",".join(sorted(scope)),
+            key,
+        )
+    return True
 
 
 def _row_offsets(index: torch.Tensor, spec: Any, m: int, k: int):
@@ -569,6 +629,9 @@ class VaqResident:
         """
         global _DEVICE_DECODE_OK, _DEVICE_DECODE_CHECKED
 
+        if _forced_reference(getattr(self.container, "name", None)):
+            return None
+
         ops = _resolve_row_ops()
         if ops is None or not _DEVICE_DECODE_OK:
             return None
@@ -754,6 +817,9 @@ class VaqResident:
         is a kernel reading the wrong stream.
         """
         global _DEVICE_GEMV_OK, _DEVICE_GEMV_CHECKED
+
+        if _forced_reference(getattr(self.container, "name", None)):
+            return None
 
         ops = _resolve_row_ops()
         if ops is None or not _DEVICE_GEMV_OK:

@@ -1159,6 +1159,7 @@ if TYPE_CHECKING:
     VLLM_TPU_USING_PATHWAYS: bool = False
     VLLM_USE_DEEP_GEMM: bool = True
     VLLM_MOE_USE_DEEP_GEMM: bool = True
+    VAQ_FORCE_REFERENCE: str = "0"
     VLLM_USE_DEEP_GEMM_E8M0: bool = True
     VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES: bool = True
     VLLM_DEEP_GEMM_WARMUP: Literal[
@@ -17591,6 +17592,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="True",
         effective_default="True",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    # Serve VAQ weights without the sm_70 row-decode or GEMV kernels.
+    "VAQ_FORCE_REFERENCE": env_var(
+        lambda: os.getenv("VAQ_FORCE_REFERENCE", "0").strip(),
+        description=(
+            "Force VAQ onto its torch reference decode and a plain matmul, "
+            "retiring the sm_70 row-decode and GEMV kernels. Both device paths "
+            "verify themselves against the reference exactly once, on the first "
+            "range the process decodes, and that first range is whatever loads "
+            "first -- so a kernel that is wrong only for a later container's "
+            "spec passes the check and then serves wrong numbers. '1' applies "
+            "to every container; a comma-separated list of container names "
+            "('attn', 'expert,shared') applies only to those, which keeps the "
+            "untouched containers on their fast path so the run stays usable as "
+            "a diagnostic. Separates a kernel fault from a weight or sharding "
+            "fault without changing the weights, the placement or the parallel "
+            "layout. Slow; not a way to run in production."
+        ),
+        category="configuration",
+        declared_default="0",
+        effective_default="0",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
