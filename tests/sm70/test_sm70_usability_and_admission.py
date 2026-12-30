@@ -139,6 +139,9 @@ def test_auto_profile_qwen38_27b_dflash2_and_explicit_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.delenv("VLLM_USE_SPINLOOP_EXT", raising=False)
+    monkeypatch.setattr(
+        "vllm.sm70_profiles.auto_profile._cpu_supports_mwaitx", lambda: True
+    )
     draft_dir = tmp_path / "Qwen3.8-27B-DFlash2"
     draft_dir.mkdir()
     (draft_dir / "config.json").write_text(
@@ -215,6 +218,8 @@ def test_auto_profile_flash_next_tiers_and_pcie_degradation(
         hf_text_config=SimpleNamespace(
             model_type="qwen4_exp_text",
             hidden_size=2560,
+            hc_count=4,
+            hc_lowrank=320,
             layer_types=["linear_attention", "full_attention"],
         ),
     )
@@ -243,6 +248,18 @@ def test_auto_profile_flash_next_tiers_and_pcie_degradation(
     assert args_hi.speculative_config["method"] == "mtp"
     assert args_hi.speculative_config["num_speculative_tokens"] == 5
     assert os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") == "spawn"
+
+    # 4x16GB NVLink host with hidden_size=2560 retains 2048/4 bounds
+    args_16g_nvlink = _make_engine_args()
+    resolve_sm70_auto_profile(
+        args_16g_nvlink,
+        model_cfg,
+        usage_context=SimpleNamespace(name="OPENAI_API_SERVER"),
+        hardware=_make_hw(gpu_count=4, vram_gib=16.0, interconnect="nvlink"),
+        argv=["/models/Qwen3.8-Flash-Next-NVFP4", "-tp", "4"],
+    )
+    assert args_16g_nvlink.max_num_batched_tokens == 2048
+    assert args_16g_nvlink.max_num_seqs == 4
 
     # Compact 16GB PCIe-no-P2P host gracefully degrades without crashing
     args_lo = _make_engine_args()
@@ -527,3 +544,258 @@ def test_align_mode_snaps_auto_block_size_to_mamba_grid():
     assert snapped == 1024
     assert grid % snapped == 0
     assert snapped % block_step == 0
+
+
+def test_preflight_admission_qwen4_ple_offload_modes_on_32gb_host(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    import vllm.models.qwen4_exp.common.ple as ple
+
+    model_dir = tmp_path / "Qwen4-35B-A3B-NVFP4"
+    model_dir.mkdir()
+    (model_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "metadata": {"total_size": 44 * _GIB},
+                "weight_map": {
+                    "model.language_model.layers.1.ple.ple_embedding."
+                    "ngram_embedding.shard_0.weight": "ple.safetensors",
+                    "model.language_model.layers.0.mlp.weight": "body.safetensors",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with open(model_dir / "ple.safetensors", "wb") as f:
+        f.truncate(19 * _GIB)
+    with open(model_dir / "body.safetensors", "wb") as f:
+        f.truncate(25 * _GIB)
+
+    model_cfg = SimpleNamespace(
+        model=str(model_dir),
+        architectures=["Qwen4MoeForConditionalGeneration"],
+        max_model_len=131072,
+        hf_text_config=SimpleNamespace(
+            layer_types=["linear_attention"] * 30 + ["full_attention"] * 10,
+            num_hidden_layers=40,
+            ple_layer_ids=[2],
+            ple_embed_dim=1024,
+            ngram_vocab_size_base=5000000,
+            ngram_size=5,
+        ),
+    )
+    hw_32g = _make_hw(
+        gpu_count=4,
+        vram_gib=32.0,
+        free_gib=31.0,
+        host_total_gib=32.0,
+        host_avail_gib=22.0,
+    )
+    monkeypatch.setattr(ple, "total_host_bytes", lambda: 32 * _GIB)
+    monkeypatch.setattr(ple, "available_host_bytes", lambda: 22 * _GIB)
+
+    # Auto mode on a 32 GiB host falls back to disk-mmap (~1.5 GiB RAM) -> admits.
+    args_auto = _make_engine_args(
+        model=str(model_dir), tensor_parallel_size=4, ple_offload="auto"
+    )
+    rep_auto = run_sm70_preflight_admission(
+        args_auto, model_cfg, hardware=hw_32g, mode="enforce"
+    )
+    assert rep_auto.status == "admit"
+    assert rep_auto.estimated_host_ram_gib < 10.0
+
+    # Explicit disk mode on 32 GiB host -> admits.
+    args_disk = _make_engine_args(
+        model=str(model_dir), tensor_parallel_size=4, ple_offload="disk"
+    )
+    rep_disk = run_sm70_preflight_admission(
+        args_disk, model_cfg, hardware=hw_32g, mode="enforce"
+    )
+    assert rep_disk.status == "admit"
+    assert rep_disk.estimated_host_ram_gib < 10.0
+
+    # Explicit ram mode on 32 GiB host -> rejects with --ple-offload disk hint.
+    args_ram = _make_engine_args(
+        model=str(model_dir), tensor_parallel_size=4, ple_offload="ram"
+    )
+    with pytest.raises(RuntimeError, match="--ple-offload disk"):
+        run_sm70_preflight_admission(
+            args_ram, model_cfg, hardware=hw_32g, mode="enforce"
+        )
+
+
+def test_auto_profile_qwen4_35b_dflash2_zero_config_16gb_and_32gb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+    monkeypatch.delenv("CUDA_DISABLE_PERF_BOOST", raising=False)
+    draft_dir = tmp_path / "Qwen4-35B-A3B-DFlash2"
+    draft_dir.mkdir()
+    (draft_dir / "config.json").write_text(
+        json.dumps({"architectures": ["DFlash2DraftModel"]}), encoding="utf-8"
+    )
+
+    def _make_qwen4_cfg():
+        return SimpleNamespace(
+            model="/models/Qwen4-35B-A3B-NVFP4",
+            architectures=["Qwen4MoeForConditionalGeneration"],
+            is_moe=True,
+            max_model_len=1048576,
+            hf_text_config=SimpleNamespace(
+                model_type="qwen4_moe_text",
+                hidden_size=2048,
+                hc_count=4,
+                hc_lowrank=256,
+                layer_types=["linear_attention", "full_attention"],
+            ),
+        )
+
+    # 4x16GB multimodal zero-config: caps max_model_len to 131072 and enables
+    # sharded context_fc + sharded selector codebook + 1024-token blocks.
+    args_16g = _make_engine_args(
+        max_model_len=None,
+        language_model_only=False,
+        speculative_config={"model": str(draft_dir)},
+    )
+    cfg_16g = _make_qwen4_cfg()
+    hw_16g = _make_hw(gpu_count=4, vram_gib=16.0, interconnect="nvlink")
+    hw_16g.driver_version = "580.178.04"
+    rep_16g = resolve_sm70_auto_profile(
+        args_16g,
+        cfg_16g,
+        usage_context=SimpleNamespace(name="OPENAI_API_SERVER"),
+        hardware=hw_16g,
+        argv=["/models/Qwen4-35B-A3B-NVFP4", "-tp", "4"],
+    )
+    assert rep_16g.enabled is True
+    assert args_16g.max_model_len == 131072
+    assert cfg_16g.max_model_len == 131072
+    assert args_16g.block_size == 1024
+    assert args_16g.mamba_block_size == 1024
+    assert args_16g.max_num_batched_tokens == 8192
+    assert args_16g.max_num_seqs == 8
+    assert args_16g.gpu_memory_utilization == 0.88
+    assert args_16g.speculative_config["method"] == "dflash"
+    assert args_16g.speculative_config["num_speculative_tokens"] == 7
+    assert args_16g.speculative_config["draft_sample_method"] == "probabilistic"
+    assert args_16g.speculative_config["kv_cache_dtype"] == "float16"
+    assert args_16g.speculative_config["sm70_dflash2"]["sharded_context_fc"] is True
+    assert (
+        args_16g.speculative_config["sm70_dflash2"]["sharded_selector_codebook"] is True
+    )
+    assert args_16g.kernel_config.qsa_dense_short_context is True
+    assert os.environ.get("OMP_NUM_THREADS") == "1"
+    assert os.environ.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID"
+    assert os.environ.get("CUDA_DISABLE_PERF_BOOST") is None
+
+    # 4x16GB non-NVLink retains conservative 2048/4 fallback.
+    args_16g_pcie = _make_engine_args(
+        max_model_len=None,
+        language_model_only=False,
+        speculative_config={"model": str(draft_dir)},
+    )
+    resolve_sm70_auto_profile(
+        args_16g_pcie,
+        _make_qwen4_cfg(),
+        usage_context=SimpleNamespace(name="OPENAI_API_SERVER"),
+        hardware=_make_hw(gpu_count=4, vram_gib=16.0, interconnect="pcie_no_p2p"),
+        argv=["/models/Qwen4-35B-A3B-NVFP4", "-tp", "4"],
+    )
+    assert args_16g_pcie.max_num_batched_tokens == 2048
+    assert args_16g_pcie.max_num_seqs == 4
+
+    # 4x32GB DFlash2 zero-config: caps default max_model_len to 262144.
+    args_32g = _make_engine_args(
+        max_model_len=None,
+        language_model_only=False,
+        speculative_config={"model": str(draft_dir)},
+    )
+    cfg_32g = _make_qwen4_cfg()
+    resolve_sm70_auto_profile(
+        args_32g,
+        cfg_32g,
+        usage_context=SimpleNamespace(name="OPENAI_API_SERVER"),
+        hardware=_make_hw(gpu_count=4, vram_gib=32.0, interconnect="nvlink"),
+        argv=["/models/Qwen4-35B-A3B-NVFP4", "-tp", "4"],
+    )
+    assert args_32g.max_model_len == 262144
+    assert cfg_32g.max_model_len == 262144
+    assert args_32g.max_num_batched_tokens == 8192
+    assert args_32g.max_num_seqs == 8
+
+
+def test_dflash_combine_aux_hidden_states_tiles_2048_into_out():
+    import torch
+
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
+
+    seen_batch_sizes: list[int] = []
+    fc = torch.nn.Linear(64, 16, bias=False, dtype=torch.float16)
+
+    def _recording_fc(x: torch.Tensor) -> torch.Tensor:
+        seen_batch_sizes.append(int(x.shape[0]))
+        return torch.nn.functional.linear(x, fc.weight)
+
+    _recording_fc.input_size = 64  # type: ignore[attr-defined]
+    _recording_fc.weight = fc.weight  # type: ignore[attr-defined]
+    dummy = SimpleNamespace(
+        model=SimpleNamespace(use_aux_hidden_state=True, fc=_recording_fc),
+        config=SimpleNamespace(hidden_size=16),
+        _AUX_PROJECTION_TILE_ROWS=DFlashQwen3ForCausalLM._AUX_PROJECTION_TILE_ROWS,
+        get_aux_hidden_state_dtype=lambda: torch.float16,
+    )
+    dummy.combine_hidden_states = (
+        lambda h, out=None: DFlashQwen3ForCausalLM.combine_hidden_states(
+            dummy, h, out=out
+        )
+    )
+
+    torch.manual_seed(0)
+    aux = [torch.randn((5000, 16), dtype=torch.float16) for _ in range(4)]
+    staging = torch.empty((8192, 16), dtype=torch.float16)
+    res = DFlashQwen3ForCausalLM.combine_aux_hidden_states(
+        dummy, aux, out=staging[:5000]
+    )
+    assert res.data_ptr() == staging.data_ptr()
+    assert res.shape == (5000, 16)
+    assert seen_batch_sizes == [2048, 2048, 904]
+
+    ref = torch.nn.functional.linear(torch.cat(aux, dim=-1), fc.weight)
+    assert torch.equal(res, ref)
+
+
+def test_h2048_pack_mode_classification():
+    import torch
+
+    from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import HcPrefillPeerRuntime
+
+    z = lambda s: torch.empty(s, dtype=torch.float16)
+    assert (
+        HcPrefillPeerRuntime._h2048_pack_mode(
+            z((72, 8192)),
+            z((2048, 256)),
+        )
+        == 0
+    )
+    assert (
+        HcPrefillPeerRuntime._h2048_pack_mode(
+            z((3, 512, 2, 32, 8)),
+            z((64, 16, 2, 4, 8, 8)),
+        )
+        == 1
+    )
+    assert (
+        HcPrefillPeerRuntime._h2048_pack_mode(
+            z((64, 6, 4, 2, 32, 8)),
+            z((64, 4, 4, 2, 32, 8)),
+        )
+        == 2
+    )
+    assert (
+        HcPrefillPeerRuntime._h2048_pack_mode(
+            z((88, 10240)),
+            z((2560, 320)),
+        )
+        == -1
+    )

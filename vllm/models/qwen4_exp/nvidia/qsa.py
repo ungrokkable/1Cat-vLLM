@@ -29,6 +29,7 @@ from vllm.model_executor.layers.rotary_embedding import MRotaryEmbedding, get_ro
 from vllm.model_executor.models.qwen3_next import (
     Qwen3NextAttention,
     _sm70_dump_qwen_layer_tensor,
+    _sm70_qwen_layer_dump_requested,
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.qwen4_exp import (
@@ -557,6 +558,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         output_block_scale: torch.Tensor | None = None,
         dense_short_context: bool = False,
         dense_short_prefill: bool = False,
+        block_union: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         del key, value
         if output_scale is not None or output_block_scale is not None:
@@ -567,26 +569,40 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             raise NotImplementedError("QSA does not support sliding-window attention")
 
         num_tokens = attn_metadata.num_actual_tokens
-        if num_tokens and (
-            getattr(layer, "host_kv_enabled", False) or dense_short_prefill
-        ):
-            # Direct host QSA and dense Flash-V100 prefill write every active row.
-            output[num_tokens:].zero_()
+        writes_all_active_rows = (
+            getattr(layer, "host_kv_enabled", False)
+            or dense_short_prefill
+            or dense_short_context
+            or block_union is not None
+            or (
+                not getattr(layer, "qsa_dcp_sharded", False)
+                and self.kv_cache_dtype
+                in ("auto", "float16", "int8", "int8_per_token_head")
+            )
+        )
+        if num_tokens and writes_all_active_rows:
+            # Direct host QSA, dense prefill/decode, and GPU sparse QSA kernels
+            # unconditionally overwrite every active row (0.0 when denom == 0).
+            if num_tokens < output.shape[0]:
+                output[num_tokens:].zero_()
         else:
             output.zero_()
         if num_tokens == 0:
             return output
 
-        topk_buffer = getattr(layer, "topk_indices_buffer", None)
-        if topk_buffer is None:
-            raise RuntimeError("QSA owner did not provide its top-k buffer")
-        logical_indices = topk_buffer[:num_tokens]
+        logical_indices: torch.Tensor | None = None
+        if block_union is None:
+            topk_buffer = getattr(layer, "topk_indices_buffer", None)
+            if topk_buffer is None:
+                raise RuntimeError("QSA owner did not provide its top-k buffer")
+            logical_indices = topk_buffer[:num_tokens]
         token_to_req = token_to_req[:num_tokens]
         if getattr(layer, "host_kv_enabled", False):
             if query_positions is None or sequence_lengths is None:
                 raise RuntimeError(
                     "Host QSA requires exact positions and sequence lengths"
                 )
+            assert logical_indices is not None
             layer.host_kv_forward(
                 query[:num_tokens],
                 logical_indices,
@@ -628,7 +644,11 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         if dense_short_prefill:
             from flash_attn_v100 import flash_attn_prefill_paged
 
-            q_starts = attn_metadata.query_start_loc.tolist()
+            qsl_cpu = getattr(attn_metadata, "query_start_loc_cpu", None)
+            if qsl_cpu is not None:
+                q_starts = qsl_cpu[: attn_metadata.seq_lens.shape[0] + 1].tolist()
+            else:
+                q_starts = attn_metadata.query_start_loc.tolist()
             num_reqs = len(q_starts) - 1
             for req_i in range(num_reqs):
                 st = int(q_starts[req_i])
@@ -668,8 +688,12 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
 
             gate = None
             if output_gate is not None:
-                gate = output_gate[:num_tokens].reshape(
-                    num_tokens, query.shape[1], query.shape[2]
+                gate = (
+                    output_gate[:num_tokens]
+                    if output_gate.ndim == 3
+                    else output_gate[:num_tokens].reshape(
+                        num_tokens, query.shape[1], query.shape[2]
+                    )
                 )
             assert sequence_lengths is not None and query_positions is not None
             qsa_dense_decode(
@@ -685,6 +709,30 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             )
             return output
 
+        if block_union is not None:
+            from .ops.qsa import qsa_sparse_m8_w8_attention
+
+            assert query_positions is not None and sequence_lengths is not None
+            u_blocks, u_mask, u_count = block_union
+            if not qsa_sparse_m8_w8_attention(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                u_blocks,
+                u_mask,
+                u_count,
+                attn_metadata.block_table,
+                query_positions[:num_tokens],
+                sequence_lengths,
+                output[:num_tokens],
+                output_gate[:num_tokens] if output_gate is not None else None,
+            ):
+                raise RuntimeError(
+                    "SM70 QSA block-union sparse attention rejected an admitted batch"
+                )
+            return output
+
+        assert logical_indices is not None
         if getattr(layer, "qsa_dcp_sharded", False):
             if output_gate is None:
                 raise RuntimeError("QSA DCP requires its output gate")
@@ -723,6 +771,11 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             v_scale=layer._v_scale_float,
             k_scale_cache=k_scale_cache,
             v_scale_cache=v_scale_cache,
+            max_seq_len=(
+                int(attn_metadata.max_seq_len)
+                if attn_metadata.max_seq_len > 0
+                else None
+            ),
             **qsa_metadata,
         )
         return output
@@ -1577,7 +1630,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )[:, : self.host_kv.width]
             dcp2_rt = getattr(self, "_sm70_dcp2_runtime", None)
             pre_gathered = getattr(self, "_dcp2_pre_gathered", None)
-            self._dcp2_pre_gathered = None
+            self._dcp2_pre_gathered: (
+                tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+            ) = None
             if (
                 dcp2_rt is not None
                 and dcp2_rt.enabled
@@ -1870,7 +1925,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
 
             workspace = prefill_history_workspace(state)
-        if workspace is None and getattr(self, "_host_kv_write_deferred", False):
+        if (
+            workspace is None
+            and getattr(self, "_host_kv_write_deferred", False)
+            and self._host_kv_new is not None
+        ):
             state.write(*self._host_kv_new)
             self._host_kv_write_deferred = False
 
@@ -2262,27 +2321,39 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         return query, key, value, gate.reshape(*token_shape, self.q_size)
 
     def _use_dense_short_context(
-        self, num_tokens: int, side_metadata: QSAForwardMetadata
+        self,
+        num_tokens: int,
+        side_metadata: QSAForwardMetadata,
+        main_metadata: FlashAttentionMetadata | None = None,
     ) -> bool:
-        """True in context-bucketed graphs where QSA would select every token."""
+        """True when every query attends densely within the indexer budget."""
         if not self._dense_short_context or self.indexer.skip_topk:
             return False
-        if getattr(self, "qsa_dcp_sharded", False):
+        if self.host_kv_enabled or getattr(self, "qsa_dcp_sharded", False):
             return False
         descriptor = get_forward_context().batch_descriptor
         bucket = getattr(descriptor, "attention_context_bucket", None)
+        max_query_len = self._decode_query_len
         if bucket is None or bucket > self.indexer.token_topk:
-            logger.info_once(
-                "QSA dense short-context skipped: tokens=%d bucket=%s budget=%d",
-                num_tokens,
-                bucket,
-                self.indexer.token_topk,
-            )
-            return False
+            if (
+                not torch.cuda.is_current_stream_capturing()
+                and main_metadata is not None
+                and 0 < main_metadata.max_seq_len <= self.indexer.token_topk
+                and num_tokens > 0
+            ):
+                max_query_len = num_tokens
+            else:
+                logger.info_once(
+                    "QSA dense short-context skipped: tokens=%d bucket=%s budget=%d",
+                    num_tokens,
+                    bucket,
+                    self.indexer.token_topk,
+                )
+                return False
         from .ops.qsa_dense import qsa_dense_supported
 
         supported = qsa_dense_supported(
-            self._decode_query_len,
+            max_query_len,
             self.num_heads,
             self.num_kv_heads,
             self.head_dim,
@@ -2290,7 +2361,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             side_metadata.seq_lens.shape[0],
         )
         logger.info_once(
-            "QSA dense short-context %s: tokens=%d requests=%d bucket=%d",
+            "QSA dense short-context %s: tokens=%d requests=%d bucket=%s",
             "enabled" if supported else "unsupported",
             num_tokens,
             side_metadata.seq_lens.shape[0],
@@ -2310,7 +2381,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and not self.host_kv_enabled
             and not getattr(self, "qsa_dcp_sharded", False)
             and not torch.cuda.is_current_stream_capturing()
-            and num_tokens >= 64
+            and num_tokens >= 1
             and main_metadata.max_seq_len > 0
             and main_metadata.max_seq_len <= self.indexer.token_topk
             and self.kv_cache_dtype in ("auto", "float16")
@@ -2359,40 +2430,278 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 key[:num_tokens],
                 value[:num_tokens],
             )
-        dense_decode = self._use_dense_short_context(num_tokens, side_metadata)
+        dense_decode = self._use_dense_short_context(
+            num_tokens, side_metadata, main_metadata=main_metadata
+        )
         dense_prefill = (not dense_decode) and self._use_dense_short_prefill(
             num_tokens, main_metadata
         )
         dense = dense_decode or dense_prefill
-        selected = self.indexer(
-            hidden_states,
-            positions,
-            self.topk_indices_buffer[:num_tokens],
-            select=not dense,
-        )
-        if selected.shape != (
-            num_tokens,
-            self.indexer.output_width,
+        fused_dense_prep_done = False
+        block_union: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        selected: torch.Tensor | None = None
+        if (
+            dense_decode
+            and not self.host_kv_enabled
+            and query.dim() == 2
+            and not self.indexer.skip_topk
+            and self.indexer.use_fused_pre_indexer
+            and hidden_states.shape[-1]
+            == (self.indexer.index_n_heads + self.indexer.index_kv_heads)
+            * self.indexer.index_head_dim
         ):
-            raise RuntimeError("QSA indexer returned an invalid selection shape")
-        selected = _sm70_dump_qwen_layer_tensor(
-            "qsa_selected_indices",
-            self.indexer.layer_id,
-            "qsa",
-            selected,
-        )
-        recorder = self._round_cost_selection
-        if recorder is not None and not dense:
-            recorder.capture(
-                selected,
-                side_metadata.token_to_req[:num_tokens],
-                side_metadata.logical_positions[:num_tokens],
+            idx_meta = self.indexer._metadata()
+            if idx_meta is not None:
+                from .ops.qsa_dense import (
+                    qsa_dense_pre_indexer_and_prep,
+                    qsa_dense_pre_indexer_and_prep_supported,
+                )
+
+                raw_meta, comp_meta = idx_meta
+                idx_k = hidden_states[
+                    :num_tokens,
+                    self.indexer.index_n_heads * self.indexer.index_head_dim :,
+                ]
+                if (
+                    raw_meta.num_actual_tokens == num_tokens
+                    and qsa_dense_pre_indexer_and_prep_supported(
+                        num_tokens,
+                        self.num_heads,
+                        self.head_dim,
+                        self.indexer.index_head_dim,
+                        query[:num_tokens],
+                        idx_k,
+                        self.rotary_emb.cos_sin_cache,
+                        self.indexer.rotary_emb.cos_sin_cache,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        self.indexer.k_layernorm.weight,
+                        comp_meta.k_work_metadata,
+                    )
+                ):
+                    key_cache, value_cache = self.kv_cache.unbind(1)
+                    prepared = query.new_empty(
+                        (num_tokens, self.num_heads, self.head_dim)
+                    )
+                    raw_state_cache = self.indexer.raw_key_cache
+                    qsa_dense_pre_indexer_and_prep(
+                        query[:num_tokens],
+                        self.rotary_emb.cos_sin_cache,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        self.q_norm.variance_epsilon,
+                        prepared,
+                        key_cache,
+                        value_cache,
+                        main_metadata.slot_mapping[:num_tokens],
+                        idx_k,
+                        positions[..., :num_tokens],
+                        self.indexer.rotary_emb.cos_sin_cache,
+                        self.indexer.k_layernorm.weight,
+                        self.indexer.q_layernorm.variance_epsilon,
+                        raw_state_cache.kv_cache,
+                        raw_meta.slot_mapping,
+                        raw_meta.block_table,
+                        raw_meta.query_start_loc,
+                        raw_meta.logical_positions,
+                        self.indexer.compressed_key_cache.kv_cache,
+                        comp_meta.slot_mapping,
+                        comp_meta.k_work_metadata,
+                        compress_ratio=self.indexer.compress_ratio,
+                        mrope_section=getattr(
+                            self.indexer.rotary_emb, "mrope_section", None
+                        ),
+                        rope_pos_offset=(
+                            raw_state_cache.rope_position_offset
+                            if raw_state_cache.rope_position_cache is not None
+                            else None
+                        ),
+                    )
+                    selected = self.topk_indices_buffer[:num_tokens]
+                    query = key = value = prepared
+                    fused_dense_prep_done = True
+        elif (
+            not dense
+            and not self.host_kv_enabled
+            and query.dim() == 2
+            and not self.indexer.skip_topk
+            and self.indexer.use_fused_pre_indexer
+            and self.kv_cache_dtype in ("auto", "float16")
+            and self.kv_cache.dtype == torch.float16
+            and hidden_states.shape[-1]
+            == (self.indexer.index_n_heads + self.indexer.index_kv_heads)
+            * self.indexer.index_head_dim
+        ):
+            idx_meta = self.indexer._metadata()
+            if idx_meta is not None:
+                from .ops.qsa_shared_key import (
+                    pre_indexer_and_prep,
+                    pre_indexer_and_prep_supported,
+                )
+
+                raw_meta, comp_meta = idx_meta
+                idx_q_width = self.indexer.index_n_heads * self.indexer.index_head_dim
+                idx_q_in = hidden_states[:num_tokens, :idx_q_width]
+                idx_k_in = hidden_states[:num_tokens, idx_q_width:]
+                key_cache, value_cache = self.kv_cache.unbind(1)
+                raw_state_cache = self.indexer.raw_key_cache
+                comp_key_cache = self.indexer.compressed_key_cache.kv_cache
+                pos_slice = positions[..., :num_tokens]
+                main_slots = main_metadata.slot_mapping[:num_tokens]
+                if (
+                    raw_meta.num_actual_tokens == num_tokens
+                    and pre_indexer_and_prep_supported(
+                        num_tokens,
+                        self.num_heads,
+                        self.head_dim,
+                        self.indexer.index_n_heads,
+                        self.indexer.index_head_dim,
+                        query[:num_tokens],
+                        idx_q_in,
+                        idx_k_in,
+                        self.rotary_emb.cos_sin_cache,
+                        self.indexer.rotary_emb.cos_sin_cache,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        self.indexer.q_layernorm.weight,
+                        self.indexer.k_layernorm.weight,
+                        key_cache,
+                        value_cache,
+                        raw_state_cache.kv_cache,
+                        comp_key_cache,
+                        pos_slice,
+                        main_slots,
+                        comp_meta.k_work_metadata,
+                    )
+                ):
+                    prepared = query.new_empty(
+                        (num_tokens, self.num_heads, self.head_dim)
+                    )
+                    idx_q_out = idx_q_in.new_empty(
+                        (
+                            num_tokens,
+                            self.indexer.index_n_heads,
+                            self.indexer.index_head_dim,
+                        )
+                    )
+                    pre_indexer_and_prep(
+                        query[:num_tokens],
+                        self.rotary_emb.cos_sin_cache,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        self.q_norm.variance_epsilon,
+                        prepared,
+                        key_cache,
+                        value_cache,
+                        main_slots,
+                        idx_q_in,
+                        idx_k_in,
+                        pos_slice,
+                        self.indexer.rotary_emb.cos_sin_cache,
+                        self.indexer.q_layernorm.weight,
+                        self.indexer.k_layernorm.weight,
+                        self.indexer.q_layernorm.variance_epsilon,
+                        idx_q_out,
+                        raw_state_cache.kv_cache,
+                        raw_meta.slot_mapping,
+                        raw_meta.block_table,
+                        raw_meta.query_start_loc,
+                        raw_meta.logical_positions,
+                        comp_key_cache,
+                        comp_meta.slot_mapping,
+                        comp_meta.k_work_metadata,
+                        compress_ratio=self.indexer.compress_ratio,
+                        mrope_section=getattr(
+                            self.indexer.rotary_emb, "mrope_section", None
+                        ),
+                        rope_pos_offset=(
+                            raw_state_cache.rope_position_offset
+                            if raw_state_cache.rope_position_cache is not None
+                            else None
+                        ),
+                        skip_idx_q=False,
+                    )
+                    query = key = value = prepared
+                    fused_dense_prep_done = True
+
+                    allow_direct_union = False
+                    nreq = int(main_metadata.block_table.shape[0])
+                    max_q_len = int(getattr(main_metadata, "max_query_len", 0))
+                    uniform_verify_batch = (nreq == 1 and 1 <= num_tokens <= 8) or (
+                        2 <= nreq <= 8
+                        and 2 <= max_q_len <= 8
+                        and num_tokens == max_q_len * nreq
+                    )
+                    if (
+                        not self.host_kv_is_draft
+                        and not getattr(self, "qsa_dcp_sharded", False)
+                        and self.num_kv_heads == 1
+                        and uniform_verify_batch
+                        and side_metadata.seq_lens.shape[0] == nreq
+                        and self.indexer.compress_ratio == 4
+                        and self.indexer.token_topk == 2048
+                        and self._round_cost_selection is None
+                        and not _sm70_qwen_layer_dump_requested(self.indexer.layer_id)
+                        and output[:num_tokens].shape == prepared.shape
+                        and output.dtype == torch.float16
+                        and output.stride(-1) == 1
+                        and (
+                            output_gate is None
+                            or (
+                                output_gate.dtype == torch.float16
+                                and output_gate.stride(-1) == 1
+                            )
+                        )
+                    ):
+                        from .ops.qsa import sm70_qsa_sparse_m8_supported
+
+                        kc_u = canonicalize_singleton_dim_strides(key_cache)
+                        vc_u = canonicalize_singleton_dim_strides(value_cache)
+                        allow_direct_union = sm70_qsa_sparse_m8_supported(
+                            prepared,
+                            kc_u,
+                            vc_u,
+                            main_metadata.block_table,
+                            side_metadata.logical_positions[:num_tokens],
+                            side_metadata.seq_lens,
+                        )
+                    selected, block_union = self.indexer.select_from_prepared_q(
+                        idx_q_out,
+                        self.topk_indices_buffer[:num_tokens],
+                        allow_direct_union=allow_direct_union,
+                    )
+        if not fused_dense_prep_done:
+            selected = self.indexer(
+                hidden_states,
+                positions,
+                self.topk_indices_buffer[:num_tokens],
+                select=not dense,
             )
+        if block_union is None:
+            assert selected is not None
+            if selected.shape != (
+                num_tokens,
+                self.indexer.output_width,
+            ):
+                raise RuntimeError("QSA indexer returned an invalid selection shape")
+            selected = _sm70_dump_qwen_layer_tensor(
+                "qsa_selected_indices",
+                self.indexer.layer_id,
+                "qsa",
+                selected,
+            )
+            recorder = self._round_cost_selection
+            if recorder is not None and not dense:
+                recorder.capture(
+                    selected,
+                    side_metadata.token_to_req[:num_tokens],
+                    side_metadata.logical_positions[:num_tokens],
+                )
+        else:
+            recorder = self._round_cost_selection
         impl = cast(Qwen4ExpQSAFlashAttentionImpl, self.impl)
         if self.host_kv_enabled:
-            self._dcp2_pre_gathered: (
-                tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
-            ) = None
+            self._dcp2_pre_gathered = None
             if query.dim() == 2:
                 raw_qkv = query[:num_tokens]
                 prepared_k = raw_qkv.new_empty((num_tokens, 1, self.head_dim))
@@ -2505,7 +2814,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                         main_metadata.slot_mapping[:num_tokens],
                     )
                     self._host_kv_write_deferred = False
-        elif query.dim() == 2:
+        elif not fused_dense_prep_done and query.dim() == 2:
             # SM70 prep: raw qkv rows -> normalized/rotated query + cache write.
             key_cache, value_cache = self.kv_cache.unbind(1)
             prepared = query.new_empty((num_tokens, self.num_heads, self.head_dim))
@@ -2523,7 +2832,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 main_metadata.slot_mapping[:num_tokens].to(torch.int64),
             )
             query = key = value = prepared
-        else:
+        elif not fused_dense_prep_done:
             impl.do_kv_cache_update(
                 self,
                 key,
@@ -2545,6 +2854,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             sequence_lengths=side_metadata.seq_lens,
             dense_short_context=dense_decode,
             dense_short_prefill=dense_prefill,
+            block_union=block_union,
         )
         if getattr(self, "_host_kv_write_deferred", False):
             self._host_kv_write_deferred = False
@@ -2568,6 +2878,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         positions: torch.Tensor,
         output: torch.Tensor | None,
         hidden_states: torch.Tensor,
+        *,
+        hc_sequence_parallel: bool = False,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         side = getattr(self, "sm70_side_projection", None)
@@ -2602,6 +2914,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 wait_hc_ag_peers_if_needed(hidden_states)
             qkv, _ = self.qkv_proj(hidden_states)
 
+        hcx_projection = getattr(self, "sm70_hcx_projection_name", None)
+        fused_hcx_output = False
+        prepare_row_prefill = False
         use_host_prep = self._sm70_qsa_host_prep and _sm70_qsa_host_prep_ready()
         if (self._sm70_qsa_prep or use_host_prep) and (
             is_sm70_decode_graph_compiling()
@@ -2616,13 +2931,38 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             q_gate = qkv[:, : self.q_size * 2].view(
                 num_tokens, self.num_heads, 2 * self.head_dim
             )
-            gate = (
-                q_gate[..., self.head_dim :]
-                if use_host_prep
-                else q_gate[..., self.head_dim :].reshape(num_tokens, self.q_size)
-            )
+            gate = q_gate[..., self.head_dim :]
             query = qkv
             key = value = qkv
+            if (
+                hcx_projection is not None
+                and self.o_proj.output_size >= self.num_heads * self.head_dim
+            ):
+                fused_hcx_output = True
+                if (
+                    output is not None
+                    and output.ndim == 2
+                    and output.shape == (num_tokens, self.o_proj.output_size)
+                    and output.dtype == qkv.dtype
+                    and output.is_contiguous()
+                ):
+                    attn_output = output
+                else:
+                    attn_output = qkv.new_empty((num_tokens, self.o_proj.output_size))
+            else:
+                attn_output = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
+        elif (
+            hc_sequence_parallel
+            and self.hidden_size == 2048
+            and hcx_projection is not None
+            and qkv.dtype == torch.float16
+        ):
+            # The HC prefill graph can fuse normalization and rotation across
+            # their FP16 boundary. Prepare the packed rows inside the existing
+            # attention op, where each stage uses the reference dtype.
+            prepare_row_prefill = True
+            query = key = value = qkv
+            gate = None
             attn_output = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
         else:
             q, k, v, gate = self._project_qkv_gate(qkv, positions)
@@ -2641,6 +2981,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 attn_output,
                 gate,
                 encoded_layer_name,
+                prepare_row_prefill,
             )
         else:
             qwen4_exp_qsa_with_output(
@@ -2652,9 +2993,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 attn_output,
                 gate,
                 encoded_layer_name,
+                prepare_row_prefill,
             )
+        if fused_hcx_output:
+            if output is not None and output.data_ptr() != attn_output.data_ptr():
+                output.copy_(attn_output)
+            return attn_output
         flat_output = attn_output.view(num_tokens, -1)
-        hcx_projection = getattr(self, "sm70_hcx_projection_name", None)
         if hcx_projection is not None:
             projected_output = torch.ops.vllm.qwen38_sm70_hcx_output_projection(
                 flat_output, hcx_projection
@@ -2880,6 +3225,7 @@ def qwen4_exp_qsa_with_output(
     output: torch.Tensor,
     output_gate: torch.Tensor | None,
     layer_name: LayerNameType,
+    prepare_row_prefill: bool = False,
 ) -> None:
     """Run the complete QSA state/update/attend transaction."""
 
@@ -2887,6 +3233,57 @@ def qwen4_exp_qsa_with_output(
     layer = get_forward_context().no_compile_layers[layer_name]
     if not isinstance(layer, Qwen4ExpQSAAttention):
         raise TypeError(f"{layer_name} is not a Qwen4Exp QSA owner")
+    if prepare_row_prefill:
+        q, k, v, output_gate = layer._project_qkv_gate(query, positions)
+        query = q.view(-1, layer.num_heads, layer.head_dim)
+        key = k.view(-1, layer.num_kv_heads, layer.head_dim)
+        value = v.view_as(key)
+    if output.ndim == 2:
+        rows = output.shape[0]
+        if rows == 0:
+            return
+        hcx_projection = getattr(layer, "sm70_hcx_projection_name", None)
+        if hcx_projection is None:
+            raise RuntimeError(f"{layer_name} missing sm70_hcx_projection_name")
+        val_width = layer.num_heads * layer.head_dim
+        from .sm70_hcx import (
+            _output_projection_out,
+            hcx_batch_m_for,
+            is_output_projection_deferred,
+        )
+
+        batch_m = hcx_batch_m_for(output.shape[1], output)
+        if (
+            0 < rows <= batch_m
+            and output.is_contiguous()
+            and output.numel() >= rows * val_width
+            and is_output_projection_deferred(hcx_projection)
+        ):
+            attn_out_3d = output.reshape(-1)[: rows * val_width].view(
+                rows, layer.num_heads, layer.head_dim
+            )
+            layer._run_qsa(
+                hidden_states,
+                positions,
+                query,
+                key,
+                value,
+                attn_out_3d,
+                output_gate,
+            )
+        else:
+            attn_out_3d = query.new_empty((rows, layer.num_heads, layer.head_dim))
+            layer._run_qsa(
+                hidden_states,
+                positions,
+                query,
+                key,
+                value,
+                attn_out_3d,
+                output_gate,
+            )
+            _output_projection_out(output, attn_out_3d.view(rows, -1), hcx_projection)
+        return
     layer._run_qsa(
         hidden_states,
         positions,
@@ -2907,6 +3304,7 @@ def qwen4_exp_qsa_with_output_fake(
     output: torch.Tensor,
     output_gate: torch.Tensor | None,
     layer_name: LayerNameType,
+    prepare_row_prefill: bool = False,
 ) -> None:
     del hidden_states, positions, query, key, value, output, output_gate, layer_name
 

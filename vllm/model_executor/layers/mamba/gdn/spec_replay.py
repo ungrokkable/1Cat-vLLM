@@ -47,7 +47,7 @@ def spec_replay_enabled(vllm_config) -> bool:
         kernel is not None
         and getattr(kernel, "gdn_spec_replay", False)
         and spec is not None
-        and spec.method == "mtp"
+        and spec.method in ("mtp", "dflash")
         and 0 < spec.num_speculative_state_tokens() < TMAX
     )
 
@@ -200,7 +200,7 @@ def _record_accepted_kernel(idx_mapping_ptr, src_ptr, dst_ptr):
         tl.store(dst_ptr + req, tl.load(src_ptr + req))
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["num_spec"])
 def _prepare_replay_rows_kernel(
     rows_ptr,
     idx_mapping_ptr,

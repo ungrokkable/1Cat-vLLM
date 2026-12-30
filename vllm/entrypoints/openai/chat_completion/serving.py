@@ -198,12 +198,13 @@ class _PrefixCacheBoundaries:
         kwargs = _PrefixCacheBoundaries._normalize_kwargs(
             tokenizer, chat_template, kwargs
         )
+        if chat_template is not None:
+            kwargs["chat_template"] = chat_template
         try:
             return _token_list(
                 tokenizer.apply_chat_template(
                     messages,
                     tools=tools,
-                    chat_template=chat_template,
                     add_generation_prompt=generation,
                     tokenize=True,
                     **kwargs,
@@ -1381,6 +1382,7 @@ class OpenAIServingChat(OpenAIServing):
         sent_tool_calls: list[dict[int, StreamedToolCall]] = [
             {} for _ in range(num_choices)
         ]
+        sent_content_parts: list[list[str]] = [[] for _ in range(num_choices)]
         num_prompt_tokens = 0
         num_cached_tokens = None
         if self.use_harmony:
@@ -1476,7 +1478,10 @@ class OpenAIServingChat(OpenAIServing):
                     continue
                 if reasoning_parser is not None:
                     raw_reasoning, raw_content = reasoning_parser.extract_reasoning(
-                        full_raw_text, request=request
+                        reasoning_parser.prepare_first_output_text(
+                            full_raw_text, generated_ids_per_choice[i]
+                        ),
+                        request=request,
                     )
                 else:
                     raw_reasoning, raw_content = None, full_raw_text
@@ -1485,23 +1490,15 @@ class OpenAIServingChat(OpenAIServing):
                     for _, tc in sorted(sent_tool_calls[i].items())
                     if tc.name
                 ]
-                visible_content = raw_content or ""
-                choice_parser = parsers[i] if i < len(parsers) else None
-                choice_tool_parser = (
-                    choice_parser.tool_parser if choice_parser is not None else None
-                )
+                streamed_content = "".join(sent_content_parts[i])
                 if streamed_tcs and (
                     tool_choice_function_name or request.tool_choice == "required"
                 ):
                     visible_content = ""
-                elif (
-                    streamed_tcs and visible_content and choice_tool_parser is not None
-                ):
-                    extracted = choice_tool_parser.extract_tool_calls(
-                        visible_content, request=request
-                    )
-                    if extracted.tools_called:
-                        visible_content = extracted.content or ""
+                elif streamed_tcs:
+                    visible_content = streamed_content
+                else:
+                    visible_content = streamed_content or (raw_content or "")
                 reasoning_done = (
                     True
                     if reasoning_parser is None
@@ -1892,9 +1889,24 @@ class OpenAIServingChat(OpenAIServing):
                             text = previous_texts[i]
                             if reasoning_parser is not None:
                                 _, content = reasoning_parser.extract_reasoning(
-                                    text, request=request
+                                    reasoning_parser.prepare_first_output_text(
+                                        text, generated_ids_per_choice[i]
+                                    ),
+                                    request=request,
                                 )
                                 text = content or ""
+                            if (
+                                output.finish_reason == "length"
+                                and text
+                                and "<tool_call>" in text
+                            ):
+                                last_open = text.rfind("<tool_call>")
+                                last_close = text.rfind("</tool_call>")
+                                if (
+                                    last_open > last_close
+                                    and "</function>" not in text[last_open:]
+                                ):
+                                    text = text[:last_open]
                             delta_message, flushed = flush_tool_calls(
                                 tool_parser,
                                 text,
@@ -2037,6 +2049,8 @@ class OpenAIServingChat(OpenAIServing):
                     record_tool_calls(
                         choice_data.delta.tool_calls or [], sent_tool_calls[i]
                     )
+                    if choice_data.delta.content:
+                        sent_content_parts[i].append(choice_data.delta.content)
                     chunk = ChatCompletionStreamResponse(
                         id=request_id,
                         object=chunk_object_type,
@@ -2283,7 +2297,10 @@ class OpenAIServingChat(OpenAIServing):
                 # If the reasoning parser is enabled,
                 # tool calls are extracted exclusively from the content.
                 reasoning, content = reasoning_parser.extract_reasoning(
-                    output.text, request=request
+                    reasoning_parser.prepare_first_output_text(
+                        output.text, output.token_ids
+                    ),
+                    request=request,
                 )
                 raw_reasoning = reasoning
                 if not request.include_reasoning:

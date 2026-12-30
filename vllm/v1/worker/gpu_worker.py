@@ -555,23 +555,27 @@ class Worker(WorkerBase):
             self.device = torch.device(f"cuda:{self.local_rank}")
             torch.accelerator.set_device_index(self.device)
 
-            # Set a conservative anti-fragmentation allocator default on SM70
-            # (16/32 GB V100) when the user did not configure one explicitly.
-            if (
-                current_platform.is_device_capability(70)
-                and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
-                and not os.environ.get("PYTORCH_ALLOC_CONF")
-            ):
-                set_allocator_settings = getattr(
-                    torch._C, "_accelerator_setAllocatorSettings", None
-                )
-                if set_allocator_settings is not None:
-                    default_conf = (
-                        "max_split_size_mb:128,garbage_collection_threshold:0.8"
+            if current_platform.is_device_capability(70):
+                if current_platform.is_cuda():
+                    from vllm.triton_utils import set_worker_triton_cache_dir
+
+                    set_worker_triton_cache_dir(envs.VLLM_CACHE_ROOT)
+
+                # Set a conservative anti-fragmentation allocator default on SM70
+                # (16/32 GB V100) when the user did not configure one explicitly.
+                if not os.environ.get("PYTORCH_CUDA_ALLOC_CONF") and not os.environ.get(
+                    "PYTORCH_ALLOC_CONF"
+                ):
+                    set_allocator_settings = getattr(
+                        torch._C, "_accelerator_setAllocatorSettings", None
                     )
-                    os.environ["PYTORCH_ALLOC_CONF"] = default_conf
-                    with suppress(Exception):
-                        set_allocator_settings(default_conf)
+                    if set_allocator_settings is not None:
+                        default_conf = (
+                            "max_split_size_mb:128,garbage_collection_threshold:0.8"
+                        )
+                        os.environ["PYTORCH_ALLOC_CONF"] = default_conf
+                        with suppress(Exception):
+                            set_allocator_settings(default_conf)
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -1811,7 +1815,7 @@ class Worker(WorkerBase):
             and views["hidden"].shape[2] == 5120
         )
         fp32_hidden_dst = views["hidden"] if use_pf_fp16 else None
-        if use_pf_fp16:
+        if fp32_hidden_dst is not None:
             h_shape = fp32_hidden_dst.shape
             h_dev = fp32_hidden_dst.device
             wire_views: dict[str, torch.Tensor] = {}
@@ -2071,6 +2075,8 @@ class Worker(WorkerBase):
                 if _MEMSNAP_DIR:
                     _memsnap_dump(get_pp_group().rank_in_group)
                 raise
+            if num_scheduled_tokens >= 2048:
+                current_platform.reclaim_driver_headroom_if_low(self.device)
             if _STEP_TIMING and num_scheduled_tokens <= 8 and _TIMING["ready"]:
                 self._record_step_timing(host_start)
             if v41_trace.ENABLED:

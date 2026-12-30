@@ -160,7 +160,16 @@ def _flash_v100_page4_device_supported(device_index: int) -> bool:
     return False
 
 
-@triton.jit(do_not_specialize=["num_requests"])
+@triton.jit(
+    do_not_specialize=["num_requests"],
+    do_not_specialize_on_alignment=[
+        "query_positions_ptr",
+        "sequence_lengths_ptr",
+        "stride_logits_row",
+        "num_rows",
+        "num_columns",
+    ],
+)
 def _qsa_mqa_paged_kernel(
     q_ptr,
     k_cache_ptr,
@@ -284,7 +293,13 @@ def _qsa_mqa_paged_kernel(
         )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "query_positions_ptr",
+        "sequence_lengths_ptr",
+        "rows",
+    ]
+)
 def _qsa_visible_blocks_kernel(
     token_to_req_ptr,
     query_positions_ptr,
@@ -315,7 +330,7 @@ def _qsa_visible_blocks_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["columns"])
 def _qsa_gather_single_request_keys_kernel(
     cache_ptr,
     page_table_ptr,
@@ -402,7 +417,14 @@ def _qsa_relu_headsum_visible_kernel(
     )
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize_on_alignment=[
+        "query_positions_ptr",
+        "sequence_lengths_ptr",
+        "output_ptr",
+        "rows",
+    ]
+)
 def _expand_qsa_indices_kernel(
     block_indices_ptr,
     query_positions_ptr,
@@ -1329,43 +1351,58 @@ def qsa_mqa_paged(
     MAX_N = max(16, triton.next_power_of_2(q.shape[1]))
     # Tuned on GB300: larger row batches provide enough parallelism to reuse Q.
     tiles_per_program = 1 if q.shape[0] <= 32 else 8
-    _qsa_mqa_paged_kernel[
-        (q.shape[0], triton.cdiv(columns, BLOCK_N * tiles_per_program))
-    ](
-        q,
-        k_cache,
-        page_table,
-        token_to_req,
-        query_positions,
-        sequence_lengths,
-        visible_blocks,
-        logits,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        k_cache.stride(0),
-        k_cache.stride(1),
-        k_cache.stride(3),
-        page_table.stride(0),
-        page_table.stride(1),
-        logits.stride(0),
-        q.shape[0],
-        columns,
-        k_cache.shape[0],
-        page_table.shape[0],
-        float(score_divisor),
-        PAGE_SIZE=k_cache.shape[1],
-        PAGE_TABLE_WIDTH=page_table.shape[1],
-        NUM_HEADS=q.shape[1],
-        HEAD_DIM=q.shape[2],
-        BLOCK_N=BLOCK_N,
-        BLOCK_D=BLOCK_D,
-        TILES_PER_PROG=tiles_per_program,
-        STAGES=2,
-        MAX_N=MAX_N,
-        COMPRESS_RATIO=compress_ratio,
-        num_warps=2,
-    )
+
+    def _launch_qsa_mqa_paged() -> None:
+        _qsa_mqa_paged_kernel[
+            (q.shape[0], triton.cdiv(columns, BLOCK_N * tiles_per_program))
+        ](
+            q,
+            k_cache,
+            page_table,
+            token_to_req,
+            query_positions,
+            sequence_lengths,
+            visible_blocks,
+            logits,
+            q.stride(0),
+            q.stride(1),
+            q.stride(2),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            k_cache.stride(3),
+            page_table.stride(0),
+            page_table.stride(1),
+            logits.stride(0),
+            q.shape[0],
+            columns,
+            k_cache.shape[0],
+            page_table.shape[0],
+            float(score_divisor),
+            PAGE_SIZE=k_cache.shape[1],
+            PAGE_TABLE_WIDTH=page_table.shape[1],
+            NUM_HEADS=q.shape[1],
+            HEAD_DIM=q.shape[2],
+            BLOCK_N=BLOCK_N,
+            BLOCK_D=BLOCK_D,
+            TILES_PER_PROG=tiles_per_program,
+            STAGES=2,
+            MAX_N=MAX_N,
+            COMPRESS_RATIO=compress_ratio,
+            num_warps=2,
+        )
+
+    try:
+        _launch_qsa_mqa_paged()
+    except RuntimeError as exc:
+        if (
+            not torch.cuda.is_current_stream_capturing()
+            and "out of memory" in str(exc).lower()
+        ):
+            torch.accelerator.synchronize(q.device)
+            torch.accelerator.empty_cache()
+            _launch_qsa_mqa_paged()
+        else:
+            raise
     return logits, visible_blocks
 
 
@@ -2790,7 +2827,7 @@ def _qsa_sparse_paged_attention_sm70_xqa_page4_batch(
 
 
 _SM70_QSA_NATIVE_G4G8_WORKSPACES: dict[
-    tuple[int, int, int, int], tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]
+    tuple[int, int, int], tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]
 ] = {}
 
 
@@ -2801,19 +2838,31 @@ def _qsa_native_g4g8_plan_workspace(
     q_group: int = 8,
     max_pages: int = _SM70_QSA_GROUPED_PAGE4_OUTPUT_PAGES,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    dev_idx = device.index if device.index is not None else -1
+    dev_idx = int(device.index) if device.index is not None else -1
     stream_id = int(torch.cuda.current_stream(device).cuda_stream)
     mask_dtype = torch.int64 if q_group == 16 else torch.uint32
-    key = (dev_idx, stream_id, q_group, max_pages)
+    key = (dev_idx, stream_id, q_group)
+    needed_elems = num_groups * max_pages
     ent = _SM70_QSA_NATIVE_G4G8_WORKSPACES.get(key)
-    if ent is None or ent[0] < num_groups:
-        cap = 1 << (num_groups - 1).bit_length()
-        pages = torch.empty((cap, max_pages), dtype=torch.int32, device=device)
-        masks = torch.empty((cap, max_pages), dtype=mask_dtype, device=device)
-        lens = torch.empty((cap,), dtype=torch.int32, device=device)
-        ent = (cap, pages, masks, lens)
+    if ent is None or ent[0] < num_groups or ent[1].numel() < needed_elems:
+        cap_groups = max(
+            1 << (num_groups - 1).bit_length(),
+            ent[0] if ent is not None else 0,
+        )
+        cap_elems = max(
+            cap_groups * max_pages,
+            ent[1].numel() if ent is not None else 0,
+        )
+        pages = torch.empty((cap_elems,), dtype=torch.int32, device=device)
+        masks = torch.empty((cap_elems,), dtype=mask_dtype, device=device)
+        lens = torch.empty((cap_groups,), dtype=torch.int32, device=device)
+        ent = (cap_groups, pages, masks, lens)
         _SM70_QSA_NATIVE_G4G8_WORKSPACES[key] = ent
-    return ent[1][:num_groups], ent[2][:num_groups], ent[3][:num_groups]
+    return (
+        ent[1][:needed_elems].view(num_groups, max_pages),
+        ent[2][:needed_elems].view(num_groups, max_pages),
+        ent[3][:num_groups],
+    )
 
 
 def _qsa_sparse_paged_attention_sm70_xqa_page4(
@@ -2829,6 +2878,7 @@ def _qsa_sparse_paged_attention_sm70_xqa_page4(
     kv_cache_dtype: str,
     k_scale: float,
     v_scale: float,
+    max_seq_len: int | None = None,
 ) -> torch.Tensor | None:
     kv_heads = k_cache.shape[2]
     group_heads = q.shape[1] // kv_heads if kv_heads > 0 else 0
@@ -2860,7 +2910,11 @@ def _qsa_sparse_paged_attention_sm70_xqa_page4(
             num_groups = grouped_rows // q_group
             pages_per_blk = k_cache.shape[1] // 4
             if has_fast_plan:
-                max_ctx_tokens = int(block_table.shape[1]) * int(k_cache.shape[1])
+                max_ctx_tokens = (
+                    int(max_seq_len)
+                    if max_seq_len is not None and max_seq_len > 0
+                    else int(block_table.shape[1]) * int(k_cache.shape[1])
+                )
                 use_small_hash = bool(use_q16 and max_ctx_tokens <= 14336)
                 out_pages = 4096 if (not use_q16 or use_small_hash) else 8192
                 pages, masks, g_lens = _qsa_native_g4g8_plan_workspace(
@@ -3219,6 +3273,196 @@ _SM70_QSA_GPU_INT8_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = 
 _SM70_QSA_GPU_FP16_OP = None
 _SM70_QSA_GPU_FP16_PROBED = False
 _SM70_QSA_GPU_FP16_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+_SM70_QSA_SPARSE_M8_OP = None
+_SM70_QSA_SPARSE_M8_PROBED = False
+_SM70_QSA_SPARSE_M8_SPLITS = 40
+_SM70_QSA_SPARSE_M8_MAX_REQS = 8
+_SM70_QSA_SPARSE_M8_CTA_BUDGET = 160
+_SM70_QSA_SPARSE_M8_WORKSPACES: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_sm70_qsa_sparse_m8_op():
+    global _SM70_QSA_SPARSE_M8_OP, _SM70_QSA_SPARSE_M8_PROBED
+    if _SM70_QSA_SPARSE_M8_PROBED:
+        return _SM70_QSA_SPARSE_M8_OP
+    _SM70_QSA_SPARSE_M8_PROBED = True
+    if not current_platform.is_device_capability(70):
+        return None
+    try:
+        import importlib
+
+        importlib.import_module("vllm._sm70_qsa_device_C")
+        ns = getattr(torch.ops, "vllm_sm70_qsa_device", None)
+        op = getattr(ns, "run_sparse_m8_w8", None)
+        if op is not None:
+            try:
+
+                @torch.library.register_fake("vllm_sm70_qsa_device::run_sparse_m8_w8")
+                def _fake_sparse_m8_w8(
+                    q,
+                    k_cache,
+                    v_cache,
+                    u_blocks,
+                    u_mask,
+                    u_count,
+                    block_table,
+                    positions,
+                    lengths,
+                    out,
+                    gate,
+                    ws_o,
+                    ws_ml,
+                    splits=40,
+                ):
+                    return None
+            except Exception:
+                pass
+        _SM70_QSA_SPARSE_M8_OP = op
+    except Exception:
+        _SM70_QSA_SPARSE_M8_OP = None
+    return _SM70_QSA_SPARSE_M8_OP
+
+
+def sm70_qsa_sparse_m8_supported(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    query_positions: torch.Tensor | None,
+    sequence_lengths: torch.Tensor | None,
+) -> bool:
+    if _get_sm70_qsa_sparse_m8_op() is None:
+        return False
+    nreq = int(block_table.shape[0]) if block_table.ndim == 2 else 0
+    m_rows = int(q.shape[0]) if q.ndim == 3 else 0
+    return bool(
+        q.is_cuda
+        and q.ndim == 3
+        and 1 <= nreq <= _SM70_QSA_SPARSE_M8_MAX_REQS
+        and m_rows >= nreq
+        and (m_rows % nreq) == 0
+        and 1 <= (m_rows // nreq) <= 8
+        and 1 <= q.shape[1] <= 32
+        and q.shape[2] == 256
+        and q.dtype == torch.float16
+        and q.stride(2) == 1
+        and k_cache.ndim == 4
+        and v_cache.shape == k_cache.shape
+        and k_cache.shape[2] == 1
+        and k_cache.shape[3] == 256
+        and k_cache.dtype == torch.float16
+        and v_cache.dtype == torch.float16
+        and k_cache.shape[1] % 4 == 0
+        and k_cache.stride(3) == 1
+        and v_cache.stride(3) == 1
+        and k_cache.data_ptr() % 16 == 0
+        and v_cache.data_ptr() % 16 == 0
+        and k_cache.stride(0) % 8 == 0
+        and k_cache.stride(1) % 8 == 0
+        and v_cache.stride(0) % 8 == 0
+        and v_cache.stride(1) % 8 == 0
+        and block_table.ndim == 2
+        and block_table.dtype == torch.int32
+        and block_table.stride(1) == 1
+        and query_positions is not None
+        and query_positions.numel() >= m_rows
+        and sequence_lengths is not None
+        and sequence_lengths.numel() >= nreq
+    )
+
+
+def qsa_sparse_m8_w8_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    u_blocks: torch.Tensor,
+    u_mask: torch.Tensor,
+    u_count: torch.Tensor,
+    block_table: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    out: torch.Tensor,
+    output_gate: torch.Tensor | None = None,
+) -> bool:
+    op = _get_sm70_qsa_sparse_m8_op()
+    if op is None or not sm70_qsa_sparse_m8_supported(
+        q, k_cache, v_cache, block_table, query_positions, sequence_lengths
+    ):
+        return False
+    if out.shape != q.shape or out.dtype != torch.float16 or out.stride(2) != 1:
+        return False
+    output_gate_view = (
+        None
+        if output_gate is None
+        else (output_gate if output_gate.shape == q.shape else output_gate.view_as(q))
+    )
+    if output_gate_view is not None and (
+        output_gate_view.dtype != torch.float16 or output_gate_view.stride(2) != 1
+    ):
+        return False
+    pos = (
+        query_positions
+        if query_positions.dtype in (torch.int64, torch.int32)
+        and query_positions.is_contiguous()
+        else query_positions.to(torch.int64).contiguous()
+    )
+    lens = (
+        sequence_lengths
+        if sequence_lengths.dtype == torch.int32 and sequence_lengths.is_contiguous()
+        else sequence_lengths.to(torch.int32).contiguous()
+    )
+    nreq = int(block_table.shape[0])
+    hq = int(q.shape[1])
+    total_groups = nreq * hq
+    splits = min(
+        _SM70_QSA_SPARSE_M8_SPLITS,
+        max(1, _SM70_QSA_SPARSE_M8_CTA_BUDGET // total_groups),
+    )
+    stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
+    ws_key = (q.device, total_groups, splits, stream_id)
+    cache = workspace_cache("qsa_sparse_m8", _SM70_QSA_SPARSE_M8_WORKSPACES)
+    ws = cache.get(ws_key)
+    if ws is None:
+        ws = (
+            torch.empty(
+                total_groups * splits * 8 * 256,
+                dtype=torch.float16,
+                device=q.device,
+            ),
+            torch.empty(
+                total_groups * 8 * splits * 2,
+                dtype=torch.float32,
+                device=q.device,
+            ),
+        )
+        cache[ws_key] = ws
+    retain_for_capture(cache, ws, q)
+    ws_o, ws_ml = ws
+    op(
+        q,
+        k_cache,
+        v_cache,
+        u_blocks,
+        u_mask,
+        u_count,
+        block_table,
+        pos,
+        lens,
+        out,
+        output_gate_view,
+        ws_o,
+        ws_ml,
+        splits,
+    )
+    logger.info_once(
+        "Using SM70 QSA shared-KV all-heads Tensor-Core sparse attention "
+        "(M=%d, B=%d, HQ=%d, splits=%d).",
+        q.shape[0],
+        nreq,
+        hq,
+        splits,
+    )
+    return True
 
 
 def _get_sm70_qsa_gpu_kv_fp16_op():
@@ -3293,20 +3537,25 @@ def _try_sm70_qsa_gpu_kv_fp16(
     req = token_to_req if token_to_req.is_contiguous() else token_to_req.contiguous()
     width = logical_indices.shape[1]
     total_tiles = (width + 63) // 64
-    max_splits = 64 if m_rows <= 16 else 16
+    head_step = 8 if q.shape[1] % 8 == 0 else 4
+    max_splits = 64 if m_rows <= 16 else (32 if m_rows <= 32 else 16)
     splits = min(total_tiles, max_splits)
-    max_m_ws = 16 if m_rows <= 16 else 64
+    max_m_ws = 16 if m_rows <= 16 else (32 if m_rows <= 32 else 64)
     stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
-    ws_key = (q.device, max_m_ws, splits, stream_id)
+    ws_key = (q.device, head_step, max_m_ws, splits, stream_id)
     cache = workspace_cache("qsa_gpu_fp16", _SM70_QSA_GPU_FP16_WORKSPACES)
     ws = cache.get(ws_key)
     if ws is None:
         ws = (
             torch.empty(
-                max_m_ws * 4 * splits * 256, dtype=torch.float32, device=q.device
+                max_m_ws * head_step * splits * 256,
+                dtype=torch.float32,
+                device=q.device,
             ),
             torch.empty(
-                max_m_ws * 4 * splits * 2, dtype=torch.float32, device=q.device
+                max_m_ws * head_step * splits * 2,
+                dtype=torch.float32,
+                device=q.device,
             ),
         )
         cache[ws_key] = ws
@@ -3371,7 +3620,7 @@ def _try_sm70_qsa_gpu_kv_int8(
         or v_scale_cache is None
         or q.dtype != torch.float16
         or q.shape[2] != 256
-        or q.shape[1] % 6 != 0
+        or (q.shape[1] % 6 != 0 and q.shape[1] % 4 != 0)
         or k_cache.shape[2] != 1
         or k_cache.dtype != torch.int8
         or v_cache.dtype != torch.int8
@@ -3409,16 +3658,23 @@ def _try_sm70_qsa_gpu_kv_int8(
     splits = (width + 63) // 64
     partial_buf = state_buf = None
     if m_rows <= 32 and splits <= 64:
+        head_step = 8 if q.shape[1] % 8 == 0 else (6 if q.shape[1] % 6 == 0 else 4)
         stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
-        ws_key = (q.device, splits, stream_id)
+        ws_key = (q.device, head_step, splits, stream_id)
         cache = workspace_cache("qsa_gpu_int8", _SM70_QSA_GPU_INT8_WORKSPACES)
         ws = cache.get(ws_key)
         if ws is None:
             ws = (
                 torch.empty(
-                    32 * 6 * splits * 256, dtype=torch.float32, device=q.device
+                    32 * head_step * splits * 256,
+                    dtype=torch.float32,
+                    device=q.device,
                 ),
-                torch.empty(32 * 6 * splits * 2, dtype=torch.float32, device=q.device),
+                torch.empty(
+                    32 * head_step * splits * 2,
+                    dtype=torch.float32,
+                    device=q.device,
+                ),
             )
             cache[ws_key] = ws
         retain_for_capture(cache, ws, q)
@@ -3460,6 +3716,7 @@ def qsa_sparse_paged_attention(
     lse: torch.Tensor | None = None,
     k_scale_cache: torch.Tensor | None = None,
     v_scale_cache: torch.Tensor | None = None,
+    max_seq_len: int | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA, optionally returning base-2 LSE for a cross-rank merge.
 
@@ -3531,7 +3788,11 @@ def qsa_sparse_paged_attention(
             raise ValueError(
                 "QSA DCP must apply its gate after merging partial outputs"
             )
-    output_gate_view = output_gate.view_as(q) if output_gate is not None else None
+    output_gate_view = (
+        None
+        if output_gate is None
+        else (output_gate if output_gate.shape == q.shape else output_gate.view_as(q))
+    )
     if output_gate_view is not None:
         if output_gate_view.dtype != q.dtype or output_gate_view.device != q.device:
             raise ValueError("QSA output gate must match the query dtype and device")
@@ -3600,6 +3861,7 @@ def qsa_sparse_paged_attention(
             "fp8_e4m3" if kv_e4m3 else "auto",
             k_scale,
             v_scale,
+            max_seq_len=max_seq_len,
         )
         if xqa_output is not None:
             if output_gate_view is not None:
@@ -3950,6 +4212,8 @@ __all__ = [
     "qsa_compress_groups_with_ratio",
     "qsa_mqa_paged",
     "qsa_select_paged_tokens",
+    "qsa_sparse_m8_w8_attention",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
+    "sm70_qsa_sparse_m8_supported",
 ]

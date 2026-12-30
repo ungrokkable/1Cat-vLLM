@@ -3,7 +3,6 @@
 """Inference-only Qwen4Exp model."""
 
 import copy
-import os
 from collections.abc import Iterable
 from itertools import islice
 from typing import Any
@@ -337,11 +336,17 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         return super().forward(hidden_states)
 
     def forward_partials(
-        self, hidden_states: torch.Tensor
+        self, hidden_states: torch.Tensor, *, hc_sequence_parallel: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Leave large HC-prefill contributions separate until the row owner."""
         fused_name = getattr(self, "_sm70_hcx_fused_moe_name", None)
-        if fused_name is not None and not self.is_sequence_parallel:
+        # The row owner consumes the routed and shared planes (or their
+        # prestaged IPC slot). The decode op returns a single summed plane.
+        if (
+            fused_name is not None
+            and not self.is_sequence_parallel
+            and not hc_sequence_parallel
+        ):
             from vllm.compilation.sm70_decode_graph import (
                 use_sm70_decode_graph_semantics,
             )
@@ -494,6 +499,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hc_sequence_parallel: bool = False,
         aux_out: list[torch.Tensor] | None = None,
         aux_tap_mode: str | None = None,
+        ple_prefetch_token: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor | tuple[torch.Tensor, torch.Tensor | None],
@@ -532,6 +538,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 query_start_loc,
                 ngram_context,
                 **({"hc_sequence_parallel": True} if hc_sequence_parallel else {}),
+                **(
+                    {"prefetch_token": ple_prefetch_token}
+                    if ple_prefetch_token is not None
+                    else {}
+                ),
             )
             hidden_states = hidden_states + ple_output
             hidden_states = snapshot_ple_diagnostic(
@@ -556,6 +567,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
             block_input = block_input[: positions.shape[-1]]
         if aux_out is not None and aux_tap_mode != "mlp_input":
             if aux_tap_mode == "block_input":
+                if hc_sequence_parallel:
+                    from .sm70_hc_prefill_peer import hc_sequence_snapshot
+
+                    # Subsequent layers reuse the peer gather bank. Consume the
+                    # owned copy here as well so the copy precedes that reuse.
+                    block_input = hc_sequence_snapshot(block_input)
                 aux_out.append(block_input)
             else:
                 if aux_tap_mode == "hc_sum":
@@ -609,6 +626,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 hidden_states=block_input,
                 positions=positions,
                 output=None,
+                **(
+                    {"hc_sequence_parallel": True}
+                    if hc_sequence_parallel
+                    and isinstance(self.self_attn, Qwen4ExpQSAAttention)
+                    else {}
+                ),
             )
         else:
             raise ValueError("Invalid layer_type")
@@ -625,9 +648,15 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if hc_sequence_parallel:
             block_input = block_input[: positions.shape[-1]]
         if aux_out is not None and aux_tap_mode == "mlp_input":
+            if hc_sequence_parallel:
+                from .sm70_hc_prefill_peer import hc_sequence_snapshot
+
+                block_input = hc_sequence_snapshot(block_input)
             aux_out.append(block_input)
         mlp_out = (
-            self.mlp.forward_partials(block_input)
+            self.mlp.forward_partials(
+                block_input, hc_sequence_parallel=hc_sequence_parallel
+            )
             if (
                 isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
                 and (
@@ -723,6 +752,7 @@ def enable_sm70_hcx(
             logger.info_once("SM70 HCX not admitted: %s.", status["reason"])
             return False
     previous_moe = False
+    prev_layer = None
     for layer in layers:
         attention = (
             layer.linear_attn.out_proj
@@ -730,7 +760,14 @@ def enable_sm70_hcx(
             else layer.self_attn.o_proj
         )
         attention.reduce_results = False
-        planes = pack_output_projection(attention) if fuse_output_projection else None
+        planes = (
+            pack_output_projection(
+                attention,
+                allow_h2048_qpn8=bool(runtime.full and runtime.local_schedule),
+            )
+            if fuse_output_projection
+            else None
+        )
         width = getattr(attention, "input_size_per_partition", None)
         if planes is not None and planes[0] != width:
             logger.info_once(
@@ -784,6 +821,12 @@ def enable_sm70_hcx(
             layer.attn_hyper_connection.enable_partial_inputs(
                 prefix + ".attn", None if layer.ple is not None else runtime
             )
+            if (
+                layer.ple is None
+                and prev_layer is not None
+                and getattr(layer.attn_hyper_connection, "_hcx_1hop", None) is not None
+            ):
+                prev_layer.mlp._sm70_hcx_direct_push_rt = runtime
             status["prepared_modules"] += 1
         layer.attn_hyper_connection._defer_ag_peers_min_m = 12288
         layer.mlp_hyper_connection.enable_partial_inputs(prefix + ".mlp", runtime)
@@ -792,12 +835,74 @@ def enable_sm70_hcx(
         )
         status["prepared_modules"] += 1
         previous_moe = isinstance(layer.mlp, Qwen4ExpSparseMoeBlock)
+        prev_layer = layer
     if previous_moe and model.hyper_connection_mixer is not None:
         model.hyper_connection_mixer._hcx_moe_payload = True
-        model.hyper_connection_mixer.enable_partial_inputs("final")
+        model.hyper_connection_mixer.enable_partial_inputs("final", runtime)
+        if (
+            prev_layer is not None
+            and getattr(model.hyper_connection_mixer, "_hcx_1hop", None) is not None
+        ):
+            prev_layer.mlp._sm70_hcx_direct_push_rt = runtime
     status.update(enabled=True, reason=None)
     logger.info_once("SM70 HCX loaded operator capability: %s.", str(status))
     return True
+
+
+def attach_sm70_hcx_qpn8_oproj(model: nn.Module) -> int:
+    """Attach H=2048 QPN8 output projections to HCX after weight prep completes.
+
+    ``enable_sm70_hcx`` runs during ``load_weights``, before
+    ``process_weights_after_loading`` (block-FP8 QPN8) and
+    ``prepare_qwen4_sm70_qpn8_inputs`` (row-group INT8 QPN8) populate the packed
+    output-projection buffers. Re-scan eligible layers once those buffers exist.
+    """
+    status = getattr(model, "sm70_hcx_status", None)
+    if (
+        not isinstance(status, dict)
+        or not status.get("enabled")
+        or status.get("output_projection_policy") != "fused"
+    ):
+        return 0
+    from .sm70_hcx import (
+        current_hcx_runtime,
+        pack_output_projection,
+        register_output_projection,
+    )
+
+    runtime = current_hcx_runtime()
+    if runtime is None or not (
+        runtime.enabled and runtime.full and runtime.local_schedule
+    ):
+        return 0
+    attached = 0
+    for layer in model.layers:
+        if not isinstance(layer, Qwen4ExpDecoderLayer):
+            continue
+        if getattr(layer.mlp_hyper_connection, "_hcx_oproj", None) is not None:
+            continue
+        attention = (
+            layer.linear_attn.out_proj
+            if layer.layer_type == "linear_attention"
+            else layer.self_attn.o_proj
+        )
+        planes = pack_output_projection(attention, allow_h2048_qpn8=True)
+        width = getattr(attention, "input_size_per_partition", None)
+        if planes is None or planes[0] != width or planes[0] > attention.output_size:
+            continue
+        prefix = f"layer{layer.layer_idx}"
+        register_output_projection(prefix, attention, defer=True)
+        layer.mlp_hyper_connection._hcx_oproj = (attention, *planes)
+        status["deferred_projections"] = int(status.get("deferred_projections", 0)) + 1
+        attached += 1
+    if attached:
+        logger.info_once(
+            "SM70 HCX attached %d deferred H=2048 QPN8 output projections "
+            "(total deferred=%d).",
+            attached,
+            status["deferred_projections"],
+        )
+    return attached
 
 
 def enable_sm70_ll_partial_hc(model: nn.Module) -> bool:
@@ -943,6 +1048,18 @@ def _enable_qwen4_prefill_sequence_partials(model: nn.Module) -> bool:
             layer.attn_hyper_connection._defer_ag_peers_min_m = 2048
         if isinstance(layer.mlp, Qwen4ExpSparseMoeBlock):
             layer.mlp.experts._hc_prefill_peer_consumer = True
+            if layer.mlp.shared_expert is not None:
+                from vllm._sm70_flashnext_prefill_ops import (
+                    has_sm70_flashnext_prefill_ops,
+                )
+
+                qm = getattr(layer.mlp.experts, "quant_method", None)
+                fe = getattr(getattr(qm, "moe_kernel", None), "fused_experts", None)
+                if (
+                    hasattr(fe, "maybe_apply_prefill_with_shared")
+                    and has_sm70_flashnext_prefill_ops()
+                ):
+                    layer.mlp.shared_expert._fn_defer_gate_to_moe = True
             if is_h2048:
                 layer.mlp_hyper_connection._defer_ag_peers_min_m = 2048
             previous_moe = True
@@ -1241,13 +1358,8 @@ class Qwen4ExpModel(nn.Module):
         else:
             self._mtp_hidden_buffer = None
         self.aux_hidden_state_layers: tuple[int, ...] = ()
-        self._aux_tap_mode: str = (
-            os.environ.get("VLLM_QWEN4_DFLASH_TAP_MODE", "block_input").strip().lower()
-            or "block_input"
-        )
-        self._aux_layer_offset: int = int(
-            os.environ.get("VLLM_QWEN4_DFLASH_LAYER_OFFSET", "0").strip() or "0"
-        )
+        self._aux_tap_mode: str = "block_input"
+        self._aux_layer_offset: int = 0
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -1290,6 +1402,34 @@ class Qwen4ExpModel(nn.Module):
             if aux_layers and layer_offset
             else aux_layers
         )
+        from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
+
+        ple_prefetch_token: torch.Tensor | None = None
+        ple_prefetch_layer_idx = -1
+        if (
+            not hc_sequence_parallel
+            and use_sm70_decode_graph_semantics()
+            and self.start_layer == 0
+            and self.end_layer >= 2
+            and input_ids is not None
+            and query_start_loc is not None
+            and ngram_context is not None
+            and not is_offload_process()
+            and current_platform.is_device_capability((7, 0))
+        ):
+            layer1_ple = getattr(self.layers[1], "ple", None)
+            if (
+                layer1_ple is not None
+                and getattr(self.layers[0], "ple", None) is None
+                and layer1_ple._supports_sm70_ple_prefetch()
+            ):
+                ple_prefetch_token = torch.ops.vllm.qwen4_exp_ple_prefetch_start(
+                    input_ids,
+                    query_start_loc,
+                    ngram_context,
+                    layer1_ple.prefix,
+                )
+                ple_prefetch_layer_idx = 1
         for layer_idx, layer in islice(
             enumerate(self.layers), self.start_layer, self.end_layer
         ):
@@ -1313,6 +1453,9 @@ class Qwen4ExpModel(nn.Module):
                 hc_sequence_parallel=hc_sequence_parallel,
                 aux_out=aux_hidden_states if want_aux else None,
                 aux_tap_mode=tap_mode if want_aux else None,
+                ple_prefetch_token=(
+                    ple_prefetch_token if layer_idx == ple_prefetch_layer_idx else None
+                ),
             )
             if deepstack_input_embeds is not None and layer_idx < len(
                 deepstack_input_embeds
@@ -1622,7 +1765,14 @@ class Qwen4ExpForCausalLM(
             and current_platform.is_device_capability(70)
             and self.model_config.dtype == torch.float16
             and self.model_config.quantization
-            in ("gguf", "modelopt", "modelopt_fp4", "modelopt_mixed")
+            in (
+                "compressed-tensors",
+                "fp8",
+                "gguf",
+                "modelopt",
+                "modelopt_fp4",
+                "modelopt_mixed",
+            )
             and not self.vllm_config.kernel_config.sm70_hcx_diagnostics
             and self.vllm_config.lora_config is None
             and self.vllm_config.compilation_config.dynamic_shapes_config.type
@@ -1673,6 +1823,7 @@ class Qwen4ExpForCausalLM(
 
         prepare_sharded_hc_storage(self, self.vllm_config)
         prepare_qwen4_sm70_qpn8_inputs(self, self.vllm_config)
+        attach_sm70_hcx_qpn8_oproj(self.model)
         prepare_sm70_ple_storage(self, self.vllm_config)
         if self.vllm_config.kernel_config.sm70_mtp_bounded_target_head:
             from vllm.model_executor.models.qwen3_5_mtp_bounded_head import (

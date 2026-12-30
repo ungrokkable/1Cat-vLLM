@@ -53,6 +53,49 @@ KEEP = 128
 _CANDIDATE_TOPK_KEEP = 128
 _MAX_BOUNDED_ROWS = 64
 
+if hasattr(torch.ops._C, "sm70_bounded_upper_topk_out"):
+
+    @torch.library.register_fake("_C::sm70_bounded_upper_topk_out")
+    def _sm70_bounded_upper_topk_out_fake(
+        x, coarse, coefficients, norms_out, ids_out, upper_out, valid_vocab, keep
+    ):
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_certify_local_topk_out"):
+
+    @torch.library.register_fake("_C::sm70_certify_local_topk_out")
+    def _sm70_certify_local_topk_out_fake(
+        ids,
+        scores,
+        coarse,
+        coefficients,
+        norms,
+        cert_vals,
+        cert_ids,
+        flags,
+        k_req,
+        start,
+        tight_fp32,
+    ):
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_masked_topk_out"):
+
+    @torch.library.register_fake("_C::sm70_masked_topk_out")
+    def _sm70_masked_topk_out_fake(
+        dense, flags, out_vals, out_ids, valid_vocab, k_req, start
+    ):
+        return None
+
+
+if hasattr(torch.ops._C, "sm70_qpn8_m64_gemm_out"):
+
+    @torch.library.register_fake("_C::sm70_qpn8_m64_gemm_out")
+    def _sm70_qpn8_m64_gemm_out_fake(out, input, codes, group_scales):
+        return None
+
 
 @triton.jit
 def _input_norms(X, Norms, Width: tl.constexpr, Block: tl.constexpr):
@@ -503,38 +546,75 @@ def _proposal(
     assert 32 <= vocab <= 2147483647
     coarse = torch.empty(rows, vocab, device=x.device, dtype=torch.float16)
     is_row_group_int8 = scales.ndim == 2 and scales.size(0) > 1
-    for start in range(0, rows, 40):
-        stop = min(start + 40, rows)
-        chunk_rows = stop - start
-        prefetch = (
-            not is_row_group_int8
-            and vocab < 65536
-            and chunk_rows <= (8 if x.size(1) in (2048, 2560) else 16)
-        )
-        if x.size(1) == 2048:
-            split_k = 8 if chunk_rows <= 8 else 16
-            nacc = 1 if chunk_rows <= 8 else 2
-        else:
-            split_k = 8 if (x.size(1) == 2560 and chunk_rows <= 16) else 16
-            nacc = 1 if (vocab >= 65536 and chunk_rows <= 16) else 2
-        call_native(
-            sm70_ops.fp8_qpn8_gemm_sm70_out,
-            native_policy,
-            coarse[start:stop],
-            x[start:stop],
-            codes,
-            scales,
-            split_k,
-            nacc,
-            True,
-            prefetch,
-        )
+    chunk_step = 64 if (is_row_group_int8 and x.size(1) == 2048) else 40
+    if (
+        41 <= rows <= 64
+        and not is_row_group_int8
+        and not native_policy
+        and x.is_cuda
+        and x.dtype == torch.float16
+        and x.size(1) >= 256
+        and (x.size(1) % 256 == 0)
+        and (vocab % 32 == 0)
+        and hasattr(torch.ops._C, "sm70_qpn8_m64_gemm_out")
+        and current_platform.is_device_capability(70, device_id=x.device.index)
+    ):
+        torch.ops._C.sm70_qpn8_m64_gemm_out(coarse, x.contiguous(), codes, scales)
+    else:
+        for start in range(0, rows, chunk_step):
+            stop = min(start + chunk_step, rows)
+            chunk_rows = stop - start
+            prefetch = (
+                not is_row_group_int8
+                and vocab < 65536
+                and chunk_rows <= (8 if x.size(1) in (2048, 2560) else 16)
+            )
+            if x.size(1) == 2048:
+                split_k = 8 if chunk_rows <= 8 else 16
+                nacc = 1 if chunk_rows <= 8 else 2
+            else:
+                split_k = 8 if (x.size(1) == 2560 and chunk_rows <= 16) else 16
+                nacc = 1 if (vocab >= 65536 and chunk_rows <= 16) else 2
+            call_native(
+                sm70_ops.fp8_qpn8_gemm_sm70_out,
+                native_policy,
+                coarse[start:stop],
+                x[start:stop],
+                codes,
+                scales,
+                split_k,
+                nacc,
+                True,
+                prefetch,
+            )
     norms = torch.empty(rows, 2, device=x.device, dtype=torch.float32)
+    upper = torch.empty_like(coarse) if return_upper else None
+    ids = torch.empty(rows, keep, device=x.device, dtype=torch.int32)
+    if (
+        x.is_cuda
+        and x.dtype == torch.float16
+        and coarse.dtype == torch.float16
+        and coefficients.dtype == torch.float32
+        and keep in (32, 64, 128)
+        and keep <= valid_vocab <= vocab <= 524288
+        and hasattr(torch.ops._C, "sm70_bounded_upper_topk_out")
+        and current_platform.is_device_capability(70, device_id=x.device.index)
+    ):
+        torch.ops._C.sm70_bounded_upper_topk_out(
+            x.contiguous(),
+            coarse,
+            coefficients.contiguous(),
+            norms,
+            ids,
+            upper,
+            int(valid_vocab),
+            int(keep),
+        )
+        return coarse, norms, upper, ids
     norm_block = max(1024, triton.next_power_of_2(x.size(1)))
     _input_norms[(rows,)](
         x, norms, x.size(1), norm_block, num_warps=4 if norm_block <= 4096 else 8
     )
-    upper = torch.empty_like(coarse) if return_upper else None
     wide_ids = vocab > 65536
     tile_block = 2048 if (keep <= 32 and vocab > 32768) else 1024
     tiles = triton.cdiv(vocab, tile_block)
@@ -545,7 +625,6 @@ def _proposal(
         device=x.device,
         dtype=torch.int64 if wide_ids else torch.int32,
     )
-    ids = torch.empty(rows, keep, device=x.device, dtype=torch.int32)
     _upper_topk_tiles[(rows, tiles)](
         coarse,
         coefficients,
@@ -714,6 +793,7 @@ def _bounded_local_topk(
     k_req: int,
     native_policy=None,
     fp32_logits: bool = False,
+    defer_sentinel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     x = x.contiguous()
     rows, vocab = x.size(0), weight.size(0)
@@ -731,95 +811,149 @@ def _bounded_local_topk(
     scores = torch.empty(rows, cand_keep, device=x.device, dtype=torch.float16)
     torch.ops._C.sm70_fp16_candidate_scores_out(scores, x, weight, ids, True)
 
-    k_pow2 = max(2, triton.next_power_of_2(k_req))
-    wide_ids = vocab > 65536
     out_vals = torch.empty(rows, k_req, device=x.device, dtype=torch.float32)
     out_ids = torch.empty(rows, k_req, device=x.device, dtype=torch.int64)
     flags = torch.empty(rows, device=x.device, dtype=torch.int32)
-    cand_block = max(64, triton.next_power_of_2(cand_keep))
-    _certify_local_topk[(rows,)](
-        ids,
-        scores,
-        coarse,
-        coefficients,
-        norms,
-        out_vals,
-        out_ids,
-        flags,
-        vocab,
-        cand_keep,
-        k_req,
-        k_pow2,
-        start,
-        cand_block,
-        wide_ids,
-        fp32_logits,
-        num_warps=4,
+    is_sm70 = x.is_cuda and current_platform.is_device_capability(
+        70, device_id=x.device.index
     )
+    if (
+        is_sm70
+        and 1 <= cand_keep <= 128
+        and 1 <= k_req <= cand_keep
+        and vocab <= 524288
+        and hasattr(torch.ops._C, "sm70_certify_local_topk_out")
+    ):
+        rev_fn = getattr(torch.ops._C, "sm70_fp16_head_vocab_revision", None)
+        can_defer_fp32 = not fp32_logits or (rev_fn is not None and int(rev_fn()) >= 5)
+        use_defer = bool(defer_sentinel and can_defer_fp32 and k_req == 24)
+        torch.ops._C.sm70_certify_local_topk_out(
+            ids,
+            scores,
+            coarse,
+            coefficients.contiguous(),
+            norms,
+            out_vals,
+            out_ids,
+            flags,
+            -int(k_req) if use_defer else int(k_req),
+            int(start),
+            bool(fp32_logits),
+        )
+        if use_defer:
+            if fp32_logits:
+                from vllm.model_executor.kernels.lm_head.fp32 import (
+                    indexed_fp32_logits,
+                )
+
+                indexed_fp32_logits(x, weight, out_ids, out_vals, start=start)
+            return out_vals, out_ids
+    else:
+        k_pow2 = max(2, triton.next_power_of_2(k_req))
+        wide_ids = vocab > 65536
+        cand_block = max(64, triton.next_power_of_2(cand_keep))
+        _certify_local_topk[(rows,)](
+            ids,
+            scores,
+            coarse,
+            coefficients,
+            norms,
+            out_vals,
+            out_ids,
+            flags,
+            vocab,
+            cand_keep,
+            k_req,
+            k_pow2,
+            start,
+            cand_block,
+            wide_ids,
+            fp32_logits,
+            num_warps=4,
+        )
 
     dense = coarse
     torch.ops._C.sm70_fp16_masked_head_out(dense, x, weight, flags, True)
-    tiles = triton.cdiv(vocab, 1024)
-    count = tiles * k_pow2
-    scratch = torch.empty(
-        rows,
-        count,
-        device=x.device,
-        dtype=torch.int64 if wide_ids else torch.int32,
-    )
-    _masked_topk_tiles[(rows, tiles)](
-        dense,
-        flags,
-        scratch,
-        vocab,
-        valid_vocab,
-        tiles,
-        k_pow2,
-        1024,
-        wide_ids,
-        num_warps=4,
-    )
-    while count > 1024:
-        stages = triton.cdiv(count, 1024)
-        reduced = torch.empty(
-            rows, stages * k_pow2, device=x.device, dtype=scratch.dtype
+    if (
+        is_sm70
+        and 1 <= k_req <= 64
+        and k_req <= valid_vocab <= vocab <= 524288
+        and hasattr(torch.ops._C, "sm70_masked_topk_out")
+    ):
+        torch.ops._C.sm70_masked_topk_out(
+            dense,
+            flags,
+            out_vals,
+            out_ids,
+            int(valid_vocab),
+            int(k_req),
+            int(start),
         )
-        _masked_topk_stage[(rows, stages)](
+    else:
+        k_pow2 = max(2, triton.next_power_of_2(k_req))
+        wide_ids = vocab > 65536
+        tiles = triton.cdiv(vocab, 1024)
+        count = tiles * k_pow2
+        scratch = torch.empty(
+            rows,
+            count,
+            device=x.device,
+            dtype=torch.int64 if wide_ids else torch.int32,
+        )
+        _masked_topk_tiles[(rows, tiles)](
+            dense,
             flags,
             scratch,
-            reduced,
-            count,
-            stages,
+            vocab,
+            valid_vocab,
+            tiles,
             k_pow2,
             1024,
             wide_ids,
             num_warps=4,
         )
-        scratch = reduced
-        count = stages * k_pow2
-    merge_block = max(64, triton.next_power_of_2(count))
-    _masked_topk_finish[(rows,)](
-        flags,
-        scratch,
-        out_vals,
-        out_ids,
-        count,
-        k_req,
-        k_pow2,
-        start,
-        merge_block,
-        wide_ids,
-        num_warps=4 if merge_block <= 1024 else 8,
-    )
+        while count > 1024:
+            stages = triton.cdiv(count, 1024)
+            reduced = torch.empty(
+                rows, stages * k_pow2, device=x.device, dtype=scratch.dtype
+            )
+            _masked_topk_stage[(rows, stages)](
+                flags,
+                scratch,
+                reduced,
+                count,
+                stages,
+                k_pow2,
+                1024,
+                wide_ids,
+                num_warps=4,
+            )
+            scratch = reduced
+            count = stages * k_pow2
+        merge_block = max(64, triton.next_power_of_2(count))
+        _masked_topk_finish[(rows,)](
+            flags,
+            scratch,
+            out_vals,
+            out_ids,
+            count,
+            k_req,
+            k_pow2,
+            start,
+            merge_block,
+            wide_ids,
+            num_warps=4 if merge_block <= 1024 else 8,
+        )
     if fp32_logits:
+        from vllm.distributed import get_tensor_model_parallel_world_size
         from vllm.model_executor.kernels.lm_head.fp32 import indexed_fp32_logits
 
-        local_ids = (out_ids - start).contiguous()
-        indexed_fp32_logits(x, weight, local_ids, out_vals)
-        # Re-sort descending by exact FP32 logits so TP1 / single-row callers
-        # never observe out-of-order FP16 ties in top-p/top-k nucleus checks.
-        out_vals, order = torch.sort(out_vals, dim=-1, descending=True, stable=True)
-        out_ids = out_ids.gather(-1, order)
+        indexed_fp32_logits(x, weight, out_ids, out_vals, start=start)
+        # Re-sort descending by exact FP32 logits only when TP=1; TP>1 callers
+        # immediately gather all shards and run global sort_topk_with_vocab_ties.
+        if get_tensor_model_parallel_world_size() == 1:
+            out_vals, order = torch.sort(out_vals, dim=-1, descending=True, stable=True)
+            out_ids = out_ids.gather(-1, order)
     return out_vals, out_ids
 
 
@@ -872,6 +1006,8 @@ class MTPBoundedTargetHead(nn.Module):
         hidden_states: torch.Tensor,
         top_k: int,
         bias: torch.Tensor | None = None,
+        *,
+        defer_sentinel: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         width = int(self.weight.shape[1])
         if (
@@ -894,7 +1030,7 @@ class MTPBoundedTargetHead(nn.Module):
         num_pad = int(getattr(self.shard_indices, "num_org_vocab_padding", 0))
         valid_vocab = vocab - num_pad
         k_req = min(int(top_k), valid_vocab)
-        max_rows = 16 if width == 2048 else _MAX_BOUNDED_ROWS
+        max_rows = _MAX_BOUNDED_ROWS
         if (
             not 1 <= rows <= max_rows
             or not 1 <= k_req <= 64
@@ -913,6 +1049,7 @@ class MTPBoundedTargetHead(nn.Module):
             k_req,
             self.native_ops.arguments,
             self._fp32_logits,
+            defer_sentinel,
         )
         out_shape = (*hidden_states.shape[:-1], k_req)
         return vals.reshape(out_shape), ids.reshape(out_shape)
@@ -944,7 +1081,7 @@ class MTPBoundedTargetHead(nn.Module):
         if (
             bias is not None
             or hidden_states.ndim < 2
-            or width != 2048
+            or width not in (2048, 2560, 5120)
             or hidden_states.shape[-1] != width
             or hidden_states.dtype != torch.float16
             or hidden_states.device != self.weight.device
@@ -957,15 +1094,24 @@ class MTPBoundedTargetHead(nn.Module):
         rows = int(x_2d.shape[0])
         vocab = int(self.weight.shape[0])
         k_req = min(int(top_k), vocab)
-        if not 1 <= rows <= 32 or not 1 <= k_req <= 24:
+        if not 1 <= rows <= 64 or not 1 <= k_req <= 24:
             return None
         from vllm.model_executor.kernels.lm_head.fp32 import indexed_fp32_logits
         from vllm.model_executor.layers.sm70_compact_topk import compact_half_topk
 
-        if rows <= 16:
+        is_row_group_int8 = self.scales.ndim == 2 and self.scales.size(0) > 1
+        is_row_group_int8_k2048 = x_2d.size(1) == 2048 and is_row_group_int8
+
+        def _draft_qpn8_params(chunk_rows: int) -> tuple[int, int]:
+            if width == 2048:
+                return (8 if chunk_rows <= 8 else 16), (1 if chunk_rows <= 8 else 2)
+            split_k = 8 if (width == 2560 and chunk_rows <= 16) else 16
+            nacc = 1 if (vocab >= 65536 and chunk_rows <= 16) else 2
+            return split_k, nacc
+
+        if rows <= 40 or (rows <= 64 and is_row_group_int8_k2048):
             coarse = torch.empty((rows, vocab), device=x_2d.device, dtype=torch.float16)
-            split_k = 8 if rows <= 8 else 16
-            nacc = 1 if rows <= 8 else 2
+            split_k, nacc = _draft_qpn8_params(rows)
             self.native_ops.invoke(
                 call_native,
                 sm70_ops.fp8_qpn8_gemm_sm70_out,
@@ -979,19 +1125,93 @@ class MTPBoundedTargetHead(nn.Module):
                 True,
                 False,
             )
+        elif (
+            not is_row_group_int8
+            and vocab % 32 == 0
+            and not self.native_ops.arguments
+            and hasattr(torch.ops._C, "sm70_qpn8_m64_gemm_out")
+        ):
+            coarse = torch.empty((rows, vocab), device=x_2d.device, dtype=torch.float16)
+            torch.ops._C.sm70_qpn8_m64_gemm_out(coarse, x_2d, self.codes, self.scales)
         else:
-            coarse = torch.mm(x_2d, self.weight.t())
-        selected = compact_half_topk(coarse)
-        if selected is None:
-            return None
-        _, cand_ids = selected
-        cand_ids = cand_ids.contiguous()
+            coarse = torch.empty((rows, vocab), device=x_2d.device, dtype=torch.float16)
+            for start in range(0, rows, 32):
+                stop = min(start + 32, rows)
+                chunk_rows = stop - start
+                split_k, nacc = _draft_qpn8_params(chunk_rows)
+                self.native_ops.invoke(
+                    call_native,
+                    sm70_ops.fp8_qpn8_gemm_sm70_out,
+                    self.native_ops.arguments,
+                    coarse[start:stop],
+                    x_2d[start:stop],
+                    self.codes,
+                    self.scales,
+                    split_k,
+                    nacc,
+                    True,
+                    False,
+                )
+        cand_ids = None
+        if (
+            k_req <= 24
+            and 64 <= vocab <= 131072
+            and coarse.stride(1) == 1
+            and hasattr(torch.ops._C, "sm70_compact_half_topk_ids_out")
+        ):
+            cand_k = 32
+            if vocab <= 65535:
+                partial = torch.empty(
+                    (rows, ((vocab + 1023) // 1024) * cand_k),
+                    dtype=torch.uint32,
+                    device=x_2d.device,
+                )
+            else:
+                partial = torch.empty(
+                    (rows, ((vocab + 2047) // 2048) * cand_k),
+                    dtype=torch.int64,
+                    device=x_2d.device,
+                )
+            cand_ids_i32 = torch.empty(
+                (rows, cand_k), dtype=torch.int32, device=x_2d.device
+            )
+            torch.ops._C.sm70_compact_half_topk_ids_out(
+                coarse, partial, cand_ids_i32, cand_k
+            )
+            if (
+                hasattr(torch.ops._C, "sm70_small_topk_f32_out")
+                and hasattr(torch.ops._C, "sm70_indexed_fp32_logits_out")
+                and rows <= 64
+                and cand_k <= 128
+                and k_req <= 32
+            ):
+                cand_ids = cand_ids_i32
+            else:
+                cand_ids = cand_ids_i32.to(torch.int64)
+        if cand_ids is None:
+            selected = compact_half_topk(coarse)
+            if selected is None:
+                return None
+            _, cand_ids = selected
+            cand_ids = cand_ids.contiguous()
         cand_fp32 = torch.empty(
             (rows, cand_ids.shape[1]), device=x_2d.device, dtype=torch.float32
         )
         indexed_fp32_logits(x_2d, self.weight, cand_ids, cand_fp32)
-        vals, pos = torch.topk(cand_fp32, k=k_req, dim=-1)
-        ids = cand_ids.gather(-1, pos) + self.start
+        if (
+            rows <= 64
+            and cand_ids.shape[1] <= 128
+            and k_req <= 32
+            and hasattr(torch.ops._C, "sm70_small_topk_f32_out")
+        ):
+            vals = torch.empty((rows, k_req), device=x_2d.device, dtype=torch.float32)
+            ids = torch.empty((rows, k_req), device=x_2d.device, dtype=torch.int64)
+            torch.ops._C.sm70_small_topk_f32_out(
+                cand_fp32, cand_ids, vals, ids, k_req, int(self.start)
+            )
+        else:
+            vals, pos = torch.topk(cand_fp32, k=k_req, dim=-1)
+            ids = cand_ids.gather(-1, pos) + self.start
         out_shape = (*hidden_states.shape[:-1], k_req)
         return vals.reshape(out_shape), ids.reshape(out_shape)
 
@@ -1008,10 +1228,32 @@ class MTPBoundedTargetHead(nn.Module):
         ):
             return None
         if width == 2048 and hidden_states.shape[0] > 16:
-            # At M > 16 for H=2048, dense FP16 cuBLAS Tensor Cores beat bounded
-            # QPN8 certification while preserving the exact FP16 argmax oracle.
-            logits = torch.mm(hidden_states, self.weight.t())
+            vocab = int(self.weight.shape[0])
             num_pad = int(getattr(self.shard_indices, "num_org_vocab_padding", 0))
+            valid_vocab = vocab - num_pad
+            if (
+                valid_vocab >= _CANDIDATE_TOPK_KEEP
+                and vocab <= 524288
+                and hasattr(torch.ops._C, "sm70_bounded_upper_topk_out")
+                and hasattr(torch.ops._C, "sm70_certify_local_topk_out")
+                and hasattr(torch.ops._C, "sm70_masked_topk_out")
+            ):
+                vals, ids = self.native_ops.invoke(
+                    _bounded_local_topk,
+                    hidden_states,
+                    self.weight,
+                    self.codes,
+                    self.scales,
+                    self.coefficients,
+                    self.start,
+                    valid_vocab,
+                    1,
+                    self.native_ops.arguments,
+                    False,
+                    False,
+                )
+                return torch.stack([vals.squeeze(-1), ids.squeeze(-1).float()], dim=-1)
+            logits = torch.mm(hidden_states, self.weight.t())
             if num_pad > 0:
                 logits[..., -num_pad:] = -float("inf")
             vals, ids = logits.max(dim=-1)

@@ -12,7 +12,6 @@ codes, MXFP4 one E8M0 scale per 32; the codes, their packing and the fragment
 order are the same, so both formats share the kernels.
 """
 
-import os
 from dataclasses import dataclass
 
 import torch
@@ -343,28 +342,24 @@ class _ScaleCaches:
     w2_scales_u8: torch.Tensor
 
 
-def skinny_w1_splitk(num_tokens: int, hidden_dim: int) -> int:
-    override = os.environ.get("VLLM_SM70_SKINNY_W1_SPLITK")
-    if override:
-        return int(override)
+def skinny_w1_splitk(num_tokens: int, hidden_dim: int, scale_mode: int = 0) -> int:
     if hidden_dim == 2048:
         # Empirically tuned on SM70 (V100) for Qwen4-35B-A3B (E=256, K=2048,
         # N_half=128, topk=8) across DFlash2-7 decode widths M=8,16,24,32,48,64.
+        if scale_mode == 2:
+            # Block-128x128 FP8: FAST_K2048_FP8 splitk=8 (8 KB SMEM, 3-4 CTAs/SM,
+            # software-prefetched uint4 + 16-row reuse) wins across M=1..64.
+            return 8
         if 6 <= num_tokens <= 12:
             return 8
-        if 20 <= num_tokens <= 28:
+        if 13 <= num_tokens <= 28:
             return 4
-        if 29 <= num_tokens <= 52:
+        if num_tokens >= 29:
             return 8
-        if num_tokens >= 53:
-            return 4
     return grouped_splitk(hidden_dim, 16)
 
 
 def skinny_w2_splitk(num_tokens: int, inter_dim: int) -> int:
-    override = os.environ.get("VLLM_SM70_SKINNY_W2_SPLITK")
-    if override:
-        return int(override)
     if inter_dim == 128:
         return 1
     return grouped_splitk(inter_dim, 8)
@@ -392,6 +387,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         self._w2_block_scales: torch.Tensor = w2_scale
         # 0 = NVFP4 (fp8-e4m3 per 16 codes), 1 = MXFP4 (E8M0 per 32)
         self._scale_mode: int = 0
+        self._w13_scale_mode: int = 0
         self.quant_config._w1.scale = None
         self.quant_config._w2.scale = None
         self.quantization_emulation = False
@@ -487,8 +483,28 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                     f"K={w.size(2) * 2}"
                 )
         s13, s2, sg = self._scale_rasters(layer)
+        use_w13_vec4 = (
+            sg == 16
+            and w13.size(1) % 64 == 0
+            and (w13.size(2) * 2) % 64 == 0
+            and hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70")
+            and hasattr(torch.ops._C, "skinny_moe_qpn_prefill_sm70")
+        )
+        half_tiles = (w13.size(1) >> 5) >> 1
+        g_w13 = (w13.size(2) * 2) >> 4
         for e in range(w13.size(0)):
             qc, qs = qpn_prepack(w13[e], s13[e], sg)
+            if use_w13_vec4:
+                qc = (
+                    qc.view(2, half_tiles, g_w13, 32, 8)
+                    .permute(1, 2, 3, 0, 4)
+                    .reshape(-1)
+                )
+                qs = (
+                    qs.view(2, half_tiles, g_w13 >> 1, 2, 32)
+                    .permute(1, 2, 4, 3, 0)
+                    .reshape(-1)
+                )
             w13[e].view(-1).copy_(qc)
             s13[e].view(-1).copy_(qs)
             qc, qs = qpn_prepack(w2[e], s2[e], sg)
@@ -498,11 +514,17 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             self._w1_block_scales = s13
             self._w2_block_scales = s2
             self._scale_mode = 1
+            self._w13_scale_mode = 1
+        elif use_w13_vec4:
+            self._w13_scale_mode = 3
+        else:
+            self._w13_scale_mode = 0
         logger.info_once(
             "Skinny MoE: expert weights re-permuted to QPN fragment order in "
-            "place (%d experts, one scale per %d codes)",
+            "place (%d experts, one scale per %d codes, w13_vec4=%s)",
             w13.size(0),
             sg,
+            use_w13_vec4,
         )
 
     def _scale_rasters(
@@ -680,6 +702,16 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 expert_map,
                 apply_router_weight_on_input,
             )
+
+    def _swiglu_limit(self) -> float:
+        """The layer's gemm1_clamp_limit for the kernels with a built-in SwiGLU.
+
+        The fused w13 + SiLU kernel and the prefill kernel apply it as
+        swiglu_limit_func does; 0.0 means no limit (DeepSeek-V4 and GLM-5.3
+        set 10.0).
+        """
+        limit = self.quant_config.gemm1_clamp_limit
+        return 0.0 if limit is None else float(limit)
 
     def maybe_apply_prefill_with_shared(
         self,
@@ -969,10 +1001,11 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             ws["num_tiles"],
             ws_act,
             ws["accum_f32"],
-            self._scale_mode,
+            getattr(self, "_w13_scale_mode", self._scale_mode),
             sh_c,
             gl_c,
             scale_0125,
+            self._swiglu_limit(),
         )
         if not out_is_contig:
             output.copy_(out_c)
@@ -1062,13 +1095,15 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         inter = torch.empty(
             (num_slots, inter_dim), dtype=hidden_states.dtype, device=device
         )
-        w1_splitk = skinny_w1_splitk(num_tokens, hidden_states.size(1))
+        w1_splitk = skinny_w1_splitk(
+            num_tokens, hidden_states.size(1), self._scale_mode
+        )
         if (
             activation == MoEActivation.SILU
-            and num_tokens <= 64
+            and (num_tokens <= 256 or self._w13_scale_mode == 3)
             and inter_dim % 32 == 0
             and w1.size(1) == inter_dim * 2
-            and w1_splitk in (8, 10, 16)
+            and w1_splitk in (4, 8, 10, 16)
             and hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70")
         ):
             torch.ops._C.skinny_moe_qpn_w13_silu_sm70(
@@ -1083,7 +1118,8 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 inter,
                 num_tokens,
                 w1_splitk,
-                self._scale_mode,
+                getattr(self, "_w13_scale_mode", self._scale_mode),
+                self._swiglu_limit(),
             )
         else:
             y13 = torch.empty(
