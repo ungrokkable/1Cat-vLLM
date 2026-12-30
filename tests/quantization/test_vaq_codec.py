@@ -2270,7 +2270,7 @@ def test_the_loader_does_not_keep_the_bank_it_cut():
 
 
 def test_packed_experts_refuse_tensor_parallelism():
-    """A rank must own whole experts, because a packed stream cuts on rows only.
+    """A rank must own whole experts, because plain TP would shorten w2's K.
 
     This is the failure that ended the second serve: the checkpoint's fused bank
     is the full ``[512, 1280, 2560]``, and at TP=4 without expert parallelism the

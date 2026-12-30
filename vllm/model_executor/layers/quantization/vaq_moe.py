@@ -365,32 +365,37 @@ class VaqFusedMoEMethod(FusedMoEMethodBase):
         self._tp_size = int(moe.moe_parallel_config.tp_size)
 
     def _refuse_tensor_parallel(self) -> None:
-        """Fail here if the experts are split along a dimension VAQ cannot cut.
+        """Fail here if the experts are split along a dimension we cannot cut.
 
-        A packed stream is a bit sequence with a per-block scale, so it can be
-        sliced along its ROW axis and nowhere else. Under expert parallelism
-        ``FusedMoEParallelConfig`` sets ``tp_size = 1`` -- "each device owns a set
-        of experts fully" -- so each rank gets whole experts and every slice VAQ
-        needs is a row slice. Under plain tensor parallelism the split is down the
-        intermediate dimension instead: ``w13`` loses columns and ``w2`` loses its
-        last dimension entirely, which no amount of repacking fixes without
-        decoding. It would also undo the point of VAQ -- w2 at TP=4 costs
-        512x2560x160 fp16 = 419 MB per expert per layer, ~20 GiB per rank across
-        the 49 MoE layers, on a card with 32 GB.
+        Plain tensor parallelism shards the intermediate dimension. That hits the
+        two banks differently, and only one of them is actually a problem:
 
-        So this is a limit of the format, not an unimplemented convenience.
+        * ``w13`` is ``[2I, H]`` with K=H, so sharding I removes ROWS. That is the
+          slice :func:`slice_packed` already does, no format change needed.
+        * ``w2`` is ``[H, I]`` with K=I, so sharding I removes COLUMNS -- it
+          shortens the reduction axis. :func:`slice_packed` cannot do that today.
+
+        The reason is an alignment property of the shipped spec, not of VAQ. The
+        code and index streams slice cleanly, because the sub-chunk N=4 divides the
+        TP=4 shard of 160. The scale stream does not: the expert container ships
+        S=64, and 160/64 is 2.5, so a shard would need half a scale code. S=32
+        divides 160 (and 640) and costs about 1.8% of the 4.3182 b/p rate; S=16
+        matches NVFP4's group size and costs about 5.4%.
+
+        So this is a checkpoint-format choice plus unimplemented k-slicing, not a
+        limit of the format. Decoding ``w2`` instead would cost 512x2560x160 fp16
+        = 419 MB per layer, ~20 GiB per rank across the 49 MoE layers on a 32 GB
+        card, which is why that is not the fallback either.
         """
         if self._tp_size <= 1:
             return
         pc = self.moe.moe_parallel_config
         raise VaqError(
             f"{self.prefix}: packed experts with tensor parallelism across "
-            f"{self._tp_size} ranks. VAQ slices a packed stream along its rows "
-            f"only, so it can hand a rank whole experts but not a slice of every "
-            f"expert: w2 would have to be decoded to keep its last dimension "
-            f"sharded. Launch with --enable-expert-parallel, which makes each "
-            f"rank own a subset of the experts in full (tp_size 1, ep_size "
-            f"{pc.ep_size})."
+            f"{self._tp_size} ranks would shard w2's reduction axis, and "
+            f"slice_packed can only cut rows. Launch with "
+            f"--enable-expert-parallel, which makes each rank own a subset of "
+            f"the experts in full (tp_size 1, ep_size {pc.ep_size})."
         )
 
     # ------------------------------------------------------------------
